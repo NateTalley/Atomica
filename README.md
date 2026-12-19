@@ -1,4 +1,4 @@
-# Sample Man
+# Atomica
 
 A star-map sample browser. Point it at your sample folders, and it charts every
 sample as a star on a 2D map where nearby stars sound alike — then lets you
@@ -84,9 +84,22 @@ intelligence.
 ## Correcting classifications
 
 The one-shot/loop, instrument, and genre tags are the model's best guess and it
-will miss some. Switch the map to **List** view, click **Edit**, and each row's
+will miss some. Switch the map to **List** view, click the pencil, and each row's
 Type and tag cells become dropdowns you can correct by hand. Corrections are
 saved per file and survive rescans — the model won't overwrite them.
+
+In the list, each row also has a checkbox, a volume slider, and a scrubbable
+waveform. The view bar above the chart is **Map**, **List**, and **Editor**.
+The ⚄ button at the right of the list column headers shuffles that list until
+you sort a column again.
+
+| Action | Result |
+| --- | --- |
+| Double-click **Loop** or **One-shot** | Cycles that sample between the two. Checked samples change together. |
+| Volume slider | Sets that sample's level (0–100%), multiplied by the master volume. 100% is the default. Checked samples share the level you set. |
+| Drag the waveform | Moves the playhead. Clicking the waveform seeks; clicking the rest of the row still plays and stops. |
+| Checkbox | Selects samples. Shift-click selects a range, and the header checkbox selects everything currently shown. Add to playlist, remove, and tag edits then apply to the whole selection. |
+| **Editor** tab | Opens the section editor. It keeps the sample already open; otherwise it uses a checked row (the last one you checked), the sample that is playing, or the first row. ✂ on a list row opens the Editor tab for that sample. Drag the waveform to choose a region. **Loop section** repeats just that region. **Speed** slows or speeds the sample's audition (one rate for the whole source, so pitch moves with it). **Save as new** writes a new WAV beside the original and leaves that file alone. **Replace original…** overwrites the file with the region only after you confirm. |
 
 ## Performance
 
@@ -143,7 +156,7 @@ src/renderer/
 ```
 
 Settings and the analysis cache live in Electron's userData directory
-(`%APPDATA%/sample-man` on Windows). Deleting `cache.json` forces a full reanalysis.
+(`%APPDATA%/atomica` on Windows). Deleting `cache.json` forces a full reanalysis.
 
 ## Notes
 

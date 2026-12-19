@@ -1,13 +1,16 @@
 {
-  "name": "sample-man",
-  "productName": "Sample Man",
+  "name": "atomica",
+  "productName": "Atomica",
   "version": "0.1.0",
   "description": "Star-map sample browser with fully editable mapping",
   "main": "src/main/main.js",
   "type": "module",
   "scripts": {
     "start": "electron .",
-    "smoke": "electron . --smoke"
+    "smoke": "electron . --smoke",
+    "test": "node --test test/list-controls.test.mjs test/section-editor.test.mjs",
+    "test:list-ui": "electron . --list-self-test",
+    "test:section-ui": "electron . --section-self-test"
   },
   "dependencies": {
     "@huggingface/transformers": "^3.3.0",

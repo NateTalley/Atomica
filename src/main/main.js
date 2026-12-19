@@ -6,9 +6,19 @@ import zlib from 'node:zlib';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { pickAudioModel } from './analysis/clap.js';
+import '../renderer/list-controls.js';
+import '../renderer/section-editor.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SMOKE = process.argv.includes('--smoke');
+const LIST_SELF_TEST = process.argv.includes('--list-self-test');
+const SECTION_SELF_TEST = process.argv.includes('--section-self-test');
+const SECTION_DEMO = process.argv.includes('--section-demo');
+if (LIST_SELF_TEST) {
+  app.setPath('userData', path.join(os.tmpdir(), 'atomica-list-self-test'));
+} else if (SECTION_SELF_TEST || SECTION_DEMO) {
+  app.setPath('userData', path.join(os.tmpdir(), 'atomica-section-self-test'));
+}
 const AUDIO_EXT = new Set(['.wav', '.wave', '.mp3', '.flac', '.ogg', '.oga']);
 const SCALARS = ['brightness', 'pitch', 'loudness', 'duration', 'attack', 'noisiness', 'flux', 'rolloff'];
 const PEAK_BINS = 128;
@@ -137,8 +147,10 @@ const defaultParams = () => ({
   axes: { x: 'brightness', y: 'pitch' },
   colorBy: 'folder',
   sizeBy: 'loudness',
-  view: 'map',
+  view: 'list',
   volume: 0.9,
+  maxDurationOn: true,
+  maxDuration: 59,
 });
 
 const state = {
@@ -146,6 +158,8 @@ const state = {
   useEmbeddings: true,
   params: defaultParams(),
   playlists: [],  // [{ id, name, paths: [] }]
+  excluded: [],   // sample paths hidden from the library; the files stay on disk
+  sections: {},   // path -> { start, end, loop, rate } applied in the library
 };
 
 // path -> { p, mt, sz, f: {..features}, mfcc: [], emb: Float32Array|null, peaks: Uint8Array|null }
@@ -167,6 +181,14 @@ async function loadSettings() {
     if (typeof s.useEmbeddings === 'boolean') state.useEmbeddings = s.useEmbeddings;
     if (s.params) state.params = { ...defaultParams(), ...s.params, weights: { ...defaultParams().weights, ...(s.params.weights || {}) } };
     if (Array.isArray(s.playlists)) state.playlists = s.playlists;
+    if (Array.isArray(s.excluded)) state.excluded = s.excluded.filter((p) => typeof p === 'string');
+    if (s.sections && typeof s.sections === 'object') {
+      state.sections = {};
+      for (const [p, sec] of Object.entries(s.sections)) {
+        const clean = SectionEditor.normalizeSection(sec);
+        if (typeof p === 'string' && clean) state.sections[p] = clean;
+      }
+    }
   } catch { /* first run */ }
 }
 
@@ -181,7 +203,7 @@ async function saveSettings() {
   try {
     await fs.writeFile(settingsFile(), JSON.stringify({
       folders: state.folders, useEmbeddings: state.useEmbeddings, params: state.params,
-      playlists: state.playlists,
+      playlists: state.playlists, excluded: state.excluded, sections: state.sections,
     }, null, 2));
   } catch (e) { console.error('saveSettings:', e); }
 }
@@ -220,7 +242,11 @@ async function loadCache() {
         peaks = new Uint8Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
         if (peaks.length !== PEAK_BINS) peaks = null;
       }
-      library.set(e.p, { p: e.p, mt: e.mt, sz: e.sz, f: e.f, mfcc: e.mfcc, emb, peaks, override: (e.override && typeof e.override === 'object') ? e.override : null });
+      library.set(e.p, {
+        p: e.p, mt: e.mt, sz: e.sz, f: e.f, mfcc: e.mfcc, emb, peaks,
+        override: (e.override && typeof e.override === 'object') ? e.override : null,
+        lyrics: typeof e.lyrics === 'string' ? e.lyrics : null,
+      });
     }
   } catch { /* no cache yet */ }
 }
@@ -239,6 +265,7 @@ async function saveCache() {
         emb: packB64(e.emb),
         peaks: packB64(e.peaks),
         override: e.override || null,
+        lyrics: typeof e.lyrics === 'string' ? e.lyrics : null,
       });
     }
     await fs.writeFile(cacheFile(), JSON.stringify({ version: CACHE_VERSION, audioModel: audioModel.id, entries }));
@@ -330,7 +357,9 @@ function pumpEmbedJobs() {
     return;
   }
   embedder.busy = true;
-  embedder.currentPaths = job.msg.items ? job.msg.items.map((it) => it.path) : [];
+  embedder.currentPaths = job.msg.items
+    ? job.msg.items.map((it) => it.path)
+    : (job.msg.path ? [job.msg.path] : []);
   embedder.onResult = job.handler;
   ew.postMessage(job.msg, job.transfers);
 }
@@ -508,9 +537,10 @@ async function rescan() {
       await ensureHeadScores();
     }
 
+    if (pruneUserPaths()) await saveSettings();
     await saveCache();
     sendDataset();
-    if (state.params.mode === 'similarity' && library.size) computeLayout(state.params);
+    if (state.params.mode === 'similarity' && datasetOrder.length) computeLayout(state.params);
     progress('idle', 0, 0, '', true);
   } catch (e) {
     console.error('rescan failed:', e);
@@ -697,6 +727,8 @@ function analyzeFiles(files) {
             emb: prev && prev.emb ? prev.emb : null,
             peaks: msg.peaks || (prev && prev.peaks) || null,
             override: (prev && prev.override) || null,
+            // same file, only re-analyzed (new audio model): its lyrics still hold
+            lyrics: prev && prev.mt === meta.mt && prev.sz === meta.sz ? prev.lyrics || null : null,
           });
           if (msg.audio48 && wantEmb && !embedFatal) {
             embTotal++;
@@ -721,8 +753,29 @@ function analyzeFiles(files) {
 
 // ------------------------------------------------------------ dataset & layout
 
+function libraryPathsInOrder() {
+  const skip = new Set(state.excluded);
+  return [...library.keys()].filter((p) => !skip.has(p)).sort();
+}
+
+function pruneUserPaths() {
+  let changed = false;
+  const nextExcluded = state.excluded.filter((p) => library.has(p));
+  if (nextExcluded.length !== state.excluded.length) {
+    state.excluded = nextExcluded;
+    changed = true;
+  }
+  for (const p of Object.keys(state.sections)) {
+    if (!library.has(p)) {
+      delete state.sections[p];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function buildDataset() {
-  datasetOrder = [...library.keys()].sort();
+  datasetOrder = libraryPathsInOrder();
   const n = datasetOrder.length;
   const peaks = new Uint8Array(n * PEAK_BINS);
   const ds = {
@@ -735,6 +788,9 @@ function buildDataset() {
     genres: new Array(n),
     kinds: new Array(n),
     bpms: new Array(n),
+    volumes: new Array(n),
+    lyrics: new Array(n),
+    excluded: state.excluded.filter((p) => library.has(p)),
     peaks,
     features: Object.fromEntries(SCALARS.map((k) => [k, new Array(n)])),
   };
@@ -750,6 +806,9 @@ function buildDataset() {
     const kind = sampleKind(e);
     ds.kinds[i] = kind;
     ds.bpms[i] = kind === 'loop' && e.f ? (e.f.bpm ?? e.f.bpmAny ?? null) : null;
+    const vol = e.override && typeof e.override.volume === 'number' ? e.override.volume : 1;
+    ds.volumes[i] = Math.min(1, Math.max(0, vol));
+    ds.lyrics[i] = typeof e.lyrics === 'string' ? e.lyrics : null;
     for (const k of SCALARS) ds.features[k][i] = e.f[k] ?? null;
   }
   return ds;
@@ -906,6 +965,8 @@ function registerIpc() {
     params: state.params,
     sampleCount: library.size,
     playlists: state.playlists,
+    excluded: state.excluded,
+    sections: state.sections,
   }));
 
   ipcMain.handle('pick-folder', async () => {
@@ -1005,9 +1066,13 @@ function registerIpc() {
     return state.playlists;
   });
 
-  ipcMain.handle('playlists:remove', async (_e, id, path) => {
+  ipcMain.handle('playlists:remove', async (_e, id, pathOrPaths) => {
     const pl = state.playlists.find((p) => p.id === id);
-    if (pl) { pl.paths = pl.paths.filter((p) => p !== path); await saveSettings(); }
+    if (pl) {
+      const drop = new Set(Array.isArray(pathOrPaths) ? pathOrPaths : [pathOrPaths]);
+      pl.paths = pl.paths.filter((p) => !drop.has(p));
+      await saveSettings();
+    }
     return state.playlists;
   });
 
@@ -1037,26 +1102,352 @@ function registerIpc() {
   }));
 
   ipcMain.handle('sample:setTags', async (_e, samplePath, patch) => {
-    const entry = library.get(samplePath);
-    if (!entry) throw new Error('unknown sample');
-    const next = { ...(entry.override || {}) };
-    if (patch.kind !== undefined) {
-      if (patch.kind === null || patch.kind === '') delete next.kind;
-      else next.kind = patch.kind === 'loop' ? 'loop' : 'oneshot';
-    }
-    if (patch.instrument !== undefined) {
-      if (!patch.instrument || patch.instrument === '—') delete next.instrument;
-      else next.instrument = String(patch.instrument);
-    }
-    if (patch.genre !== undefined) {
-      if (!patch.genre || patch.genre === '—') delete next.genre;
-      else next.genre = String(patch.genre);
-    }
-    entry.override = Object.keys(next).length ? next : null;
+    const paths = Array.isArray(samplePath) ? samplePath : [samplePath];
+    const targets = paths.map((p) => library.get(p)).filter(Boolean);
+    if (!targets.length) throw new Error('unknown sample');
+    for (const entry of targets) applyTagPatch(entry, patch || {});
     await saveCache();
     sendDataset();
     return true;
   });
+
+  ipcMain.handle('sample:saveSection', (_e, req) => saveSampleSection(req));
+
+  ipcMain.handle('section:set', async (_e, samplePath, sec) => {
+    if (!library.has(samplePath)) throw new Error('unknown sample');
+    if (!sec) delete state.sections[samplePath];
+    else {
+      const clean = SectionEditor.normalizeSection(sec);
+      if (!clean) throw new Error('invalid section');
+      state.sections[samplePath] = clean;
+    }
+    await saveSettings();
+    return true;
+  });
+
+  ipcMain.handle('sample:exclude', async (_e, paths) => {
+    const list = (Array.isArray(paths) ? paths : [paths]).filter((p) => typeof p === 'string' && library.has(p));
+    const set = new Set(state.excluded);
+    for (const p of list) set.add(p);
+    state.excluded = [...set];
+    await saveSettings();
+    publishLibraryChange();
+    return state.excluded;
+  });
+
+  ipcMain.handle('sample:restore', async (_e, paths) => {
+    const drop = new Set(Array.isArray(paths) ? paths : [paths]);
+    state.excluded = state.excluded.filter((p) => !drop.has(p));
+    await saveSettings();
+    publishLibraryChange();
+    return state.excluded;
+  });
+
+  ipcMain.handle('sample:transcribe', (_e, paths) => transcribeSamples(paths));
+}
+
+function publishLibraryChange() {
+  sendDataset();
+  if (state.params.mode === 'similarity' && datasetOrder.length) {
+    try { computeLayout(state.params); } catch (err) { console.error('layout after library change:', err); }
+  }
+}
+
+let transcribeChain = Promise.resolve();
+
+function transcribeSamples(paths) {
+  const run = transcribeChain.then(() => transcribeSamplesNow(paths));
+  transcribeChain = run.catch(() => {});
+  return run;
+}
+
+async function transcribeSamplesNow(paths) {
+  const list = [...new Set((Array.isArray(paths) ? paths : [paths]).filter((p) => library.has(p)))];
+  if (!list.length) throw new Error('unknown sample');
+  if (scanning) throw new Error('library is scanning');
+  const { decodeMono, resampleLinear } = await import('./analysis/dsp.js');
+  let transcribed = 0;
+  let failed = 0;
+  let error = '';
+  try {
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      progress('transcribe', i, list.length, `Transcribing ${path.basename(p)}…`, true);
+      try {
+        const decoded = await decodeMono(p, 15 * 60);
+        const audio = resampleLinear(decoded.data, decoded.sr, 16000);
+        const text = await new Promise((resolve, reject) => {
+          enqueueEmbedJob({ type: 'transcribe', path: p, audio }, [audio.buffer], (msg) => {
+            if (msg.type === 'transcribed') resolve(typeof msg.text === 'string' ? msg.text : '');
+            else reject(new Error(msg.error || 'transcription failed'));
+          });
+        });
+        const entry = library.get(p);
+        if (entry) {
+          entry.lyrics = text.slice(0, 4000);
+          transcribed += 1;
+        }
+      } catch (err) {
+        failed += 1;
+        error = error || String((err && err.message) || err);
+        console.error('transcribe failed:', p, err);
+      }
+    }
+    await saveCache();
+    sendDataset();
+  } finally {
+    progress('idle', 0, 0, '', true);
+  }
+  return { transcribed, failed, error };
+}
+
+// Write the selected PCM back as 16-bit WAV. Copy keeps the source file; replace overwrites it.
+async function saveSampleSection(req) {
+  const sourcePath = req && req.path;
+  const entry = sourcePath ? library.get(sourcePath) : null;
+  if (!entry) throw new Error('unknown sample');
+  if (scanning) throw new Error('library is scanning');
+  const mode = req.mode === 'replace' ? 'replace' : 'copy';
+  if (!Array.isArray(req.channels) || !req.channels.length) throw new Error('empty section');
+  const frames = req.channels.reduce((m, ch) => Math.min(m, (ch && ch.length) || 0), Infinity);
+  if (!frames) throw new Error('empty section');
+  if (frames > 192000 * 60 * 10) throw new Error('section is too long to save');
+
+  const dir = path.dirname(sourcePath);
+  let names = [];
+  try { names = await fs.readdir(dir); } catch { throw new Error('sample folder is not writable'); }
+  const base = path.basename(sourcePath);
+  const ext = path.extname(sourcePath).toLowerCase();
+  let fileName;
+  if (mode === 'replace' && (ext === '.wav' || ext === '.wave')) fileName = base;
+  else if (mode === 'replace') fileName = SectionEditor.uniqueFileName(SectionEditor.wavFileName(base), names);
+  else fileName = SectionEditor.uniqueFileName(req.fileName || SectionEditor.cutFileName(base, names), names);
+  const dest = path.join(dir, fileName);
+  if (path.resolve(path.dirname(dest)) !== path.resolve(dir)) throw new Error('refusing to write outside the sample folder');
+  if (mode === 'copy' && path.resolve(dest) === path.resolve(sourcePath)) throw new Error('refusing to overwrite the original');
+
+  const wav = SectionEditor.encodeWav(req.channels, req.sampleRate);
+  await fs.writeFile(dest, wav);
+
+  let analyzed;
+  let warning = '';
+  try {
+    const { analyzeFile } = await import('./analysis/dsp.js');
+    analyzed = await analyzeFile(dest, false);
+  } catch (err) {
+    const mono = SectionEditor.mixDown(req.channels);
+    const sr = Math.round(Number(req.sampleRate)) || 44100;
+    analyzed = {
+      features: { ...(entry.f || {}), duration: mono.length / sr },
+      mfcc: entry.mfcc ? entry.mfcc.slice() : new Array(13).fill(0),
+      peaks: SectionEditor.peakEnvelope(mono),
+    };
+    warning = (err && err.message) || String(err);
+  }
+
+  const st = await fs.stat(dest);
+  let playlistsChanged = false;
+  if (mode === 'replace') {
+    if (dest !== sourcePath) {
+      library.delete(sourcePath);
+      for (const pl of state.playlists) {
+        let hit = false;
+        pl.paths = pl.paths.map((p) => {
+          if (p !== sourcePath) return p;
+          hit = true;
+          return dest;
+        });
+        if (hit) playlistsChanged = true;
+      }
+      try { await fs.unlink(sourcePath); }
+      catch (err) { warning = warning || `Saved ${fileName}, but the old file is still on disk (${err.message})`; }
+    }
+    entry.p = dest;
+    entry.mt = st.mtimeMs;
+    entry.sz = st.size;
+    entry.f = analyzed.features;
+    entry.mfcc = analyzed.mfcc;
+    entry.emb = null;
+    entry.peaks = analyzed.peaks;
+    entry.lyrics = null;
+    library.set(dest, entry);
+    if (state.sections[sourcePath] || state.sections[dest]) playlistsChanged = true;
+    delete state.sections[sourcePath];
+    if (dest !== sourcePath) delete state.sections[dest];
+  } else {
+    library.set(dest, {
+      p: dest,
+      mt: st.mtimeMs,
+      sz: st.size,
+      f: analyzed.features,
+      mfcc: analyzed.mfcc,
+      emb: null,
+      peaks: analyzed.peaks,
+      override: entry.override ? { ...entry.override } : null,
+    });
+  }
+
+  await saveCache();
+  if (playlistsChanged) await saveSettings();
+  sendDataset();
+  if (!SECTION_SELF_TEST && !LIST_SELF_TEST && state.params.mode === 'similarity') {
+    try { computeLayout(state.params); } catch (err) { console.error('layout after section save:', err); }
+  }
+  return {
+    path: dest,
+    name: path.basename(dest),
+    previousPath: sourcePath,
+    mode,
+    duration: analyzed.features && analyzed.features.duration,
+    warning,
+  };
+}
+
+function applyTagPatch(entry, patch) {
+  const next = { ...(entry.override || {}) };
+  if (patch.kind !== undefined) {
+    if (patch.kind === null || patch.kind === '') delete next.kind;
+    else next.kind = patch.kind === 'loop' ? 'loop' : 'oneshot';
+  }
+  if (patch.instrument !== undefined) {
+    if (!patch.instrument || patch.instrument === '—') delete next.instrument;
+    else next.instrument = String(patch.instrument);
+  }
+  if (patch.genre !== undefined) {
+    if (!patch.genre || patch.genre === '—') delete next.genre;
+    else next.genre = String(patch.genre);
+  }
+  if (patch.volume !== undefined) {
+    const v = ListControls.volumeOverride(patch.volume);
+    if (v == null) delete next.volume;
+    else next.volume = v;
+  }
+  entry.override = Object.keys(next).length ? next : null;
+}
+
+// ------------------------------------------------------------ list self-test fixtures
+
+function writeToneWav(filePath) {
+  const sr = 44100;
+  const n = sr;
+  const data = Buffer.alloc(n * 2);
+  for (let i = 0; i < n; i++) {
+    const s = Math.sin((2 * Math.PI * 440 * i) / sr) * 0.2;
+    data.writeInt16LE(Math.max(-32767, Math.min(32767, Math.round(s * 32767))), i * 2);
+  }
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + data.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sr, 24);
+  header.writeUInt32LE(sr * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(data.length, 40);
+  return fs.writeFile(filePath, Buffer.concat([header, data]));
+}
+
+async function installFixtureLibrary(dir) {
+  await fs.mkdir(dir, { recursive: true });
+  const specs = [
+    ['a_alpha.wav', 'oneshot', 100],
+    ['b_beta.wav', 'oneshot', 110],
+    ['c_gamma.wav', 'loop', 120],
+    ['d_delta.wav', 'loop', 130],
+  ];
+  for (const [name, kind, bpm] of specs) {
+    const filePath = path.join(dir, name);
+    await writeToneWav(filePath);
+    const peaks = new Uint8Array(PEAK_BINS);
+    for (let i = 0; i < PEAK_BINS; i++) peaks[i] = Math.round(180 * Math.abs(Math.sin(i / 5)) + 20);
+    library.set(filePath, {
+      p: filePath,
+      mt: 1,
+      sz: 1000,
+      f: {
+        duration: 1, loudness: -12, brightness: 0.4, noisiness: 0.2,
+        rolloff: 0.5, flux: 0.1, pitch: 60, attack: 0.02, kind, bpm,
+      },
+      mfcc: new Array(13).fill(0),
+      emb: null,
+      peaks,
+      override: null,
+    });
+  }
+  for (const pl of state.playlists) {
+    if (String(pl.name || '').toLowerCase() === 'favorites') pl.paths = [];
+  }
+}
+
+async function seedListSelfTest() {
+  library.clear();
+  await installFixtureLibrary(path.join(os.tmpdir(), 'atomica-list-fixtures'));
+}
+
+async function seedSectionSelfTest() {
+  library.clear();
+  const dir = path.join(os.tmpdir(), 'atomica-section-fixtures');
+  await fs.rm(dir, { recursive: true, force: true });
+  await installFixtureLibrary(dir);
+}
+
+async function runListSelfTest() {
+  const shotDir = '/opt/cursor/artifacts';
+  const shot = async (name) => {
+    try {
+      const img = await win.webContents.capturePage();
+      await fs.mkdir(shotDir, { recursive: true });
+      await fs.writeFile(path.join(shotDir, name), img.toPNG());
+    } catch (e) { console.error('capture failed:', e); }
+  };
+  try {
+    const driver = await fs.readFile(path.join(__dirname, '../../test/list-ui-driver.js'), 'utf8');
+    const result = await Promise.race([
+      win.webContents.executeJavaScript(driver, true),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('list ui driver timed out')), 25000)),
+    ]);
+    console.log('LIST_UI', JSON.stringify(result));
+    if (!result || !result.ok) throw new Error('list ui driver failed');
+    await shot('list-controls.png');
+    console.log('LIST_UI OK');
+    app.exit(0);
+  } catch (e) {
+    console.error('LIST_UI FAIL', e);
+    await shot('list-controls-fail.png');
+    app.exit(1);
+  }
+}
+
+async function runSectionSelfTest() {
+  const shotDir = '/opt/cursor/artifacts';
+  const shot = async (name) => {
+    try {
+      const img = await win.webContents.capturePage();
+      await fs.mkdir(shotDir, { recursive: true });
+      await fs.writeFile(path.join(shotDir, name), img.toPNG());
+    } catch (e) { console.error('capture failed:', e); }
+  };
+  try {
+    const driver = await fs.readFile(path.join(__dirname, '../../test/section-ui-driver.js'), 'utf8');
+    const result = await Promise.race([
+      win.webContents.executeJavaScript(driver, true),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('section ui driver timed out')), 45000)),
+    ]);
+    console.log('SECTION_UI', JSON.stringify(result));
+    if (!result || !result.ok) throw new Error('section ui driver failed');
+    await shot('section-editor.png');
+    console.log('SECTION_UI OK');
+    app.exit(0);
+  } catch (e) {
+    console.error('SECTION_UI FAIL', e);
+    await shot('section-editor-fail.png');
+    app.exit(1);
+  }
 }
 
 // ------------------------------------------------------------ app
@@ -1071,12 +1462,12 @@ async function createWindow() {
     minWidth: 980,
     minHeight: 620,
     backgroundColor: '#000000',
-    title: 'Sample Man',
+    title: 'Atomica',
     icon: path.join(__dirname, '..', 'renderer', 'logo.png'),
     titleBarStyle: 'hidden',
     ...(mac
       ? { trafficLightPosition: { x: 12, y: (TITLEBAR_H - 14) / 2 } }
-      : { titleBarOverlay: { color: '#0d0a07', symbolColor: '#fc3b00', height: TITLEBAR_H } }),
+      : { titleBarOverlay: { color: '#0d0a07', symbolColor: '#e6b45e', height: TITLEBAR_H } }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -1084,7 +1475,7 @@ async function createWindow() {
     },
   });
   Menu.setApplicationMenu(null);
-  if (SMOKE) {
+  if (SMOKE || LIST_SELF_TEST || SECTION_SELF_TEST) {
     win.webContents.on('console-message', (_e, level, message) => {
       console.log(`[renderer:${level}] ${message}`);
     });
@@ -1097,17 +1488,22 @@ app.whenReady().then(async () => {
   await loadSettings();
   if (ensureFavoritesPlaylist()) await saveSettings();
   await loadCache();
+  if (LIST_SELF_TEST) await seedListSelfTest();
+  if (SECTION_SELF_TEST || SECTION_DEMO) await seedSectionSelfTest();
   registerIpc();
   await createWindow();
   if (library.size) {
     // push cached data to renderer once it asks (request-dataset) — nothing to do here
   }
-  if (state.folders.length) rescan();
-  if (SMOKE) {
+  if (state.folders.length && !LIST_SELF_TEST && !SECTION_SELF_TEST && !SECTION_DEMO) rescan();
+  if (LIST_SELF_TEST) {
+    setTimeout(() => { runListSelfTest(); }, 700);
+  } else if (SECTION_SELF_TEST) {
+    setTimeout(() => { runSectionSelfTest(); }, 700);
+  } else if (SMOKE) {
     setTimeout(async () => {
       try {
         const pl = await win.webContents.executeJavaScript(`(async () => {
-          document.getElementById('sideTabPl').click();
           const names = [...document.querySelectorAll('#playlistList .pl-name')].map((n) => n.textContent);
           document.getElementById('newPlaylist').click();
           const dialogOpen = !document.getElementById('nameDialog').hidden;

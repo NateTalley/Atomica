@@ -24,7 +24,7 @@ const WEIGHT_KEYS = [
   ['noisiness', 'Noisiness'],
 ];
 
-let dataset = null;          // {n, paths, names, folders, hasEmb, features, peaks, categories, genres, kinds, bpms}
+let dataset = null;          // {n, paths, names, folders, hasEmb, features, peaks, categories, genres, kinds, bpms, volumes}
 let params = null;
 let starmap = null;
 let simPositions = null;     // last similarity layout from main
@@ -32,6 +32,11 @@ let filterText = '';
 let filterKind = new Set();
 let filterInstr = new Set();
 let filterGenre = new Set();
+let libraryRoots = [];
+let folderPrefix = '';
+const expandedDirs = new Set();
+const seenRoots = new Set();
+let focusPath = null;
 let playingIdx = -1;
 let listSort = { key: 'name', dir: 1 };
 let listShuffled = false;     // dice button: keep the current order random until re-sorted
@@ -42,6 +47,18 @@ let playlistPlayQueue = null;  // array of sample indices for sequential playlis
 let playlistPlayPos = -1;
 let playlistPathSets = new Map(); // pl.id -> Set of paths, rebuilt when dataset or playlists change
 let editingIdx = -1;           // dataset index whose row has its tag editor open (-1 = none)
+let selectedPaths = new Set(); // checked list rows, keyed by sample path
+let libraryPaths = new Set(); // paths in the current dataset; reused by affectedPaths
+let selectAnchor = null;       // path of the last checkbox click, for shift-click range
+let pendingVolumes = new Map(); // path -> level while a volume save is in flight
+let sectionByPath = new Map(); // applied library boundaries: path -> { start, end, loop, rate }
+let sectionDraft = null;       // editor copy; the library keeps sectionByPath until the user applies it
+let sectionDraftDirty = false;
+let sectionEditPath = null;    // sample whose section editor is open
+let excludedPaths = new Set(); // hidden from the library; files stay on disk
+let auditionMode = null;       // 'section' plays the selection once when loop is off
+let sectionDrag = null;
+let sectionSaving = false;
 let tagVocab = { instruments: [], genres: [], kinds: ['oneshot', 'loop'] };
 let osDragPath = null;         // sample path of the current OS drag-out (drop into DAW or onto a playlist)
 const PEAK_BINS = 128;
@@ -63,15 +80,25 @@ async function init() {
   });
 
   const st = await api.getState();
-  params = st.params;
+  params = st.params || {};
+  if (params.maxDurationOn == null) params.maxDurationOn = true;
+  if (!Number.isFinite(Number(params.maxDuration)) || Number(params.maxDuration) <= 0) params.maxDuration = 59;
   playlists = st.playlists || [];
+  excludedPaths = new Set(st.excluded || []);
+  if (st.sections) {
+    for (const [p, sec] of Object.entries(st.sections)) {
+      const clean = SectionEditor.normalizeSection(sec);
+      if (clean) sectionByPath.set(p, clean);
+    }
+  }
   try { tagVocab = await api.tagsVocab(); } catch { /* keep defaults */ }
   $('useEmb').checked = st.useEmbeddings;
   renderFolders(st.folders);
+  renderExcluded();
   renderPlaylists();
   buildControls();
   syncControls();
-  setView(params.view || 'map', true);
+  setView(params.view || 'list', true);
 
   api.onDataset((ds) => { applyDataset(ds, false); });
   api.onPositions(({ positions }) => {
@@ -81,11 +108,18 @@ async function init() {
   api.onProgress(showProgress);
   api.onNotice(showNotice);
 
-  // Escape closes an open row editor first; only stops playback when none is open.
+  // Escape leaves the editor or an open row editor before it stops playback.
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
     if (!$('nameDialog').hidden) return;
+    if ($('settingsPop') && !$('settingsPop').hidden) {
+      $('settingsPop').hidden = true;
+      $('settingsBtn').classList.remove('open');
+      $('settingsBtn').setAttribute('aria-expanded', 'false');
+      return;
+    }
     if (editingIdx >= 0) closeRowEditor();
+    else if (params && params.view === 'editor') setView('list');
     else stopAudio();
   });
 
@@ -99,6 +133,32 @@ async function init() {
 }
 
 function applyDataset(ds, computeIfNeeded) {
+  if (ds && ds.n && !ds.volumes) ds.volumes = new Array(ds.n).fill(1);
+  if (ds && ds.paths && pendingVolumes.size) {
+    for (let i = 0; i < ds.n; i++) {
+      if (pendingVolumes.has(ds.paths[i])) ds.volumes[i] = pendingVolumes.get(ds.paths[i]);
+    }
+  }
+  if (ds && ds.paths) {
+    const have = new Set(ds.paths);
+    libraryPaths = have;
+    for (const p of [...selectedPaths]) if (!have.has(p)) selectedPaths.delete(p);
+    if (selectAnchor && !have.has(selectAnchor)) selectAnchor = null;
+    if (Array.isArray(ds.excluded)) {
+      excludedPaths = new Set(ds.excluded);
+      renderExcluded();
+    }
+    if (sectionEditPath && !have.has(sectionEditPath) && !sectionSaving) {
+      sectionDraft = null;
+      sectionDraftDirty = false;
+      sectionEditPath = null;
+    }
+    for (const p of [...sectionByPath.keys()]) {
+      if (!have.has(p) && !excludedPaths.has(p) && p !== sectionEditPath) sectionByPath.delete(p);
+    }
+  } else {
+    libraryPaths = new Set();
+  }
   dataset = ds;
   if (dataset && dataset.peaks && !(dataset.peaks instanceof Uint8Array)) {
     dataset.peaks = new Uint8Array(dataset.peaks);
@@ -107,11 +167,14 @@ function applyDataset(ds, computeIfNeeded) {
   rebuildTagColors();
   rebuildPlaylistPathSets();
   renderTagFilters();
+  renderExplorer();
+  syncNowPlaying();
   $('empty').hidden = ds.n > 0;
   starmap.setData(ds.n);
   restyle();
   updateStatus();
   refreshList(true);
+  syncSectionChrome();
   if (!ds.n) return;
   if (params.mode === 'axes') {
     starmap.setPositions(axesPositions(), false);
@@ -184,7 +247,23 @@ function buildControls() {
     if (masterGain && audioCtx) masterGain.gain.setValueAtTime(params.volume, audioCtx.currentTime);
     persistParams();
   });
-  $('search').addEventListener('input', () => { filterText = $('search').value.toLowerCase(); restyle(); refreshList(true); });
+  $('search').addEventListener('input', () => { filterText = $('search').value.toLowerCase(); restyle(); refreshList(true); updateStatus(); });
+  $('maxDurOn').addEventListener('change', () => {
+    params.maxDurationOn = $('maxDurOn').checked;
+    persistParams();
+    restyle();
+    refreshList(true);
+    updateStatus();
+  });
+  $('maxDur').addEventListener('change', () => {
+    const n = Math.round(Number($('maxDur').value));
+    params.maxDuration = Number.isFinite(n) ? Math.min(3600, Math.max(1, n)) : 59;
+    $('maxDur').value = String(params.maxDuration);
+    persistParams();
+    restyle();
+    refreshList(true);
+    updateStatus();
+  });
   $('clearFilters').addEventListener('click', () => {
     filterKind.clear();
     filterInstr.clear();
@@ -192,22 +271,39 @@ function buildControls() {
     renderTagFilters();
     restyle();
     refreshList(true);
+    updateStatus();
   });
   bindTagFilters();
+  bindSettings();
+  $('exploreBanner').addEventListener('click', () => setView('map'));
+  $('tagScrollUp').addEventListener('click', () => scrollTagCols(-36));
+  $('tagScrollDown').addEventListener('click', () => scrollTagCols(36));
+  $('npPlay').addEventListener('click', () => {
+    const idx = focusIndex();
+    if (idx < 0) return;
+    if (playingIdx === idx && paused) {
+      pauseTransport();
+      return;
+    }
+    if (playingIdx === idx && (currentSource || playPending)) return;
+    startPlayback(idx, 0);
+  });
+  $('npPause').addEventListener('click', () => pauseTransport());
 
   $('addFolder').addEventListener('click', async () => renderFolders(await api.pickFolder()));
   $('rescanBtn').addEventListener('click', () => api.rescan());
   $('useEmb').addEventListener('change', () => api.setEmbeddings($('useEmb').checked));
   bindFileMenu();
-  bindSideTabs();
 
-  $('viewMap').addEventListener('click', () => setView('map'));
   $('viewList').addEventListener('click', () => setView('list'));
-  $('viewShuffle').addEventListener('click', () => {
+  $('viewEditor').addEventListener('click', () => setView('editor'));
+  $('viewShuffle').addEventListener('click', (e) => {
+    e.stopPropagation();
     listShuffled = true;
     for (const el of $('listHead').querySelectorAll('span')) el.classList.remove('sort-active');
     refreshList(true);
   });
+  $('listSelectAll').addEventListener('click', onHeaderCheckClick);
   $('listHead').addEventListener('click', (e) => {
     const key = e.target.dataset && e.target.dataset.sort;
     if (!key || key === 'waveform') return;
@@ -220,8 +316,12 @@ function buildControls() {
     refreshList(true);
   });
   $('listScroll').addEventListener('scroll', () => renderListWindow());
-  window.addEventListener('resize', () => { if (params && params.view === 'list') renderListWindow(); });
+  window.addEventListener('resize', () => {
+    if (params && params.view === 'list') renderListWindow();
+    if (sectionEditPath) drawSectionWave();
+  });
   bindListPointer();
+  bindSectionEditor();
   bindPlaylistControls();
   bindContextMenu();
 }
@@ -243,31 +343,96 @@ function syncControls() {
   const vol = params.volume == null ? 0.9 : params.volume;
   $('volume').value = Math.round(vol * 100);
   $('volumeVal').textContent = `${Math.round(vol * 100)}%`;
+  $('maxDurOn').checked = params.maxDurationOn !== false;
+  const maxSec = Number(params.maxDuration);
+  $('maxDur').value = String(Number.isFinite(maxSec) && maxSec > 0 ? maxSec : 59);
   setMode(params.mode, true);
 }
 
-function setView(view, initial = false) {
-  params.view = view === 'list' ? 'list' : 'map';
-  $('viewMap').classList.toggle('active', params.view === 'map');
+let viewChange = null;
+
+function highlightedEditorPath() {
+  if (!dataset || !dataset.paths) return null;
+  const playingPath = playingIdx >= 0 && playingIdx < dataset.n ? dataset.paths[playingIdx] : null;
+  const path = ListControls.editorTarget({
+    playingPath,
+    anchorPath: selectAnchor,
+    anchorSelected: !!(selectAnchor && selectedPaths.has(selectAnchor)),
+  });
+  return path && dataset.paths.includes(path) ? path : null;
+}
+
+async function setView(view, initial = false) {
+  const next = view === 'list' || view === 'editor' ? view : 'map';
+  if (!initial && params && params.view === 'editor' && next !== 'editor') {
+    if (viewChange) return viewChange;
+    viewChange = (async () => {
+      try {
+        await confirmBoundaries();
+        sectionDraft = null;
+        sectionDraftDirty = false;
+        sectionEditPath = null;
+        applyView(next, false);
+      } finally {
+        viewChange = null;
+      }
+    })();
+    return viewChange;
+  }
+  if (next === 'editor' && !sectionEditPath && !initial) {
+    const path = highlightedEditorPath();
+    if (path) {
+      sectionEditPath = path;
+      loadDraft(path);
+    }
+  }
+  applyView(next, initial);
+}
+
+function applyView(view, initial) {
+  params.view = view === 'list' || view === 'editor' ? view : 'map';
+  const more = $('seMoreMenu');
+  if (more && params.view !== 'editor') more.hidden = true;
   $('viewList').classList.toggle('active', params.view === 'list');
-  $('viewShuffle').hidden = params.view !== 'list';
+  $('viewEditor').classList.toggle('active', params.view === 'editor');
   if (params.view !== 'list') closeRowEditor(false);
   $('map').hidden = params.view !== 'map';
   $('listWrap').hidden = params.view !== 'list';
+  syncBrowseChrome();
   updateStatusHints();
   if (!initial) persistParams();
   if (params.view === 'map') {
-    starmap.dirty = true;
-    starmap.fit();
-  } else {
+    requestAnimationFrame(() => {
+      starmap.dirty = true;
+      starmap.fit();
+    });
+  } else if (params.view === 'list') {
     refreshList(true);
+  }
+  syncSectionChrome();
+}
+
+function syncBrowseChrome() {
+  const view = params && params.view;
+  const banner = $('exploreBanner');
+  const band = $('tagBand');
+  if (banner) banner.hidden = view !== 'list';
+  if (band) band.hidden = view === 'editor';
+  if (view === 'editor' && $('settingsPop') && !$('settingsPop').hidden) {
+    $('settingsPop').hidden = true;
+    $('settingsBtn').classList.remove('open');
+    $('settingsBtn').setAttribute('aria-expanded', 'false');
   }
 }
 
 function updateStatusHints() {
-  $('statusRight').innerHTML = params.view === 'list'
-    ? 'click&nbsp;=&nbsp;play / stop&nbsp;&nbsp;·&nbsp;&nbsp;drag row&nbsp;=&nbsp;drop into DAW&nbsp;&nbsp;·&nbsp;&nbsp;right-click&nbsp;=&nbsp;show in Explorer'
-    : 'click&nbsp;=&nbsp;play / stop&nbsp;&nbsp;·&nbsp;&nbsp;drag star&nbsp;=&nbsp;drop into DAW&nbsp;&nbsp;·&nbsp;&nbsp;right-click&nbsp;=&nbsp;show in Explorer&nbsp;&nbsp;·&nbsp;&nbsp;wheel&nbsp;=&nbsp;zoom';
+  if (params.view === 'list') {
+    $('statusRight').innerHTML = 'click&nbsp;=&nbsp;play / stop&nbsp;&nbsp;·&nbsp;&nbsp;double-click type&nbsp;=&nbsp;loop / one-shot&nbsp;&nbsp;·&nbsp;&nbsp;drag waveform&nbsp;=&nbsp;scrub&nbsp;&nbsp;·&nbsp;&nbsp;scissors&nbsp;=&nbsp;editor&nbsp;&nbsp;·&nbsp;&nbsp;drag row&nbsp;=&nbsp;drop into DAW';
+  } else if (params.view === 'editor') {
+    $('statusRight').innerHTML = 'drag waveform&nbsp;=&nbsp;region&nbsp;&nbsp;·&nbsp;&nbsp;pause / stop&nbsp;&nbsp;·&nbsp;&nbsp;leaving asks before the library uses the boundaries&nbsp;&nbsp;·&nbsp;&nbsp;save as new&nbsp;=&nbsp;keep the original';
+  } else {
+    $('statusRight').innerHTML = 'click&nbsp;=&nbsp;play / stop&nbsp;&nbsp;·&nbsp;&nbsp;drag star&nbsp;=&nbsp;drop into DAW&nbsp;&nbsp;·&nbsp;&nbsp;right-click&nbsp;=&nbsp;show in Explorer&nbsp;&nbsp;·&nbsp;&nbsp;wheel&nbsp;=&nbsp;zoom';
+  }
 }
 
 function setMode(mode, initial = false) {
@@ -314,26 +479,28 @@ function bindFileMenu() {
   });
 }
 
-function bindSideTabs() {
-  const tabs = [
-    ['sideTabMap', 'panelMap'],
-    ['sideTabType', 'panelType'],
-    ['sideTabPl', 'panelPl'],
-  ];
-  for (const [tab] of tabs) {
-    $(tab).addEventListener('click', () => {
-      for (const [t, panel] of tabs) {
-        $(t).classList.toggle('active', t === tab);
-        $(panel).hidden = t !== tab;
-      }
-    });
-  }
+function bindSettings() {
+  const btn = $('settingsBtn');
+  const pop = $('settingsPop');
+  const setOpen = (open) => {
+    pop.hidden = !open;
+    btn.classList.toggle('open', open);
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  };
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setOpen(pop.hidden);
+  });
+  document.addEventListener('click', (e) => {
+    if (!pop.hidden && !pop.contains(e.target) && e.target !== btn) setOpen(false);
+  });
 }
 
 function renderFolders(folders) {
+  libraryRoots = Array.isArray(folders) ? folders : [];
   const ul = $('folderList');
   ul.innerHTML = '';
-  folders.forEach((f, i) => {
+  libraryRoots.forEach((f, i) => {
     const li = document.createElement('li');
     const name = document.createElement('span');
     name.className = 'name';
@@ -347,6 +514,208 @@ function renderFolders(folders) {
     li.append(name, x);
     ul.appendChild(li);
   });
+  renderExplorer();
+}
+
+function normPath(p) {
+  return String(p || '').replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function baseName(p) {
+  const parts = String(p || '').split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(p || '');
+}
+
+function longestRoot(prefix) {
+  let best = '';
+  for (const root of libraryRoots) {
+    const n = normPath(root);
+    if ((prefix === n || prefix.startsWith(n + '/')) && n.length > best.length) best = n;
+  }
+  return best;
+}
+
+function buildForest() {
+  const roots = libraryRoots.map((root) => ({
+    name: baseName(root),
+    path: normPath(root),
+    count: 0,
+    children: new Map(),
+  }));
+  if (!dataset) return roots;
+  for (let i = 0; i < dataset.n; i++) {
+    const original = String(dataset.paths[i]).replace(/[\\/]+/g, '/').replace(/\/+$/, '');
+    const p = original.toLowerCase();
+    let root = null;
+    for (const candidate of roots) {
+      if ((p === candidate.path || p.startsWith(candidate.path + '/'))
+        && (!root || candidate.path.length > root.path.length)) root = candidate;
+    }
+    if (!root) continue;
+    root.count++;
+    if (p === root.path) continue;
+    const parts = original.slice(root.path.length + 1).split('/');
+    parts.pop();
+    let node = root;
+    let acc = root.path;
+    for (const part of parts) {
+      acc += '/' + part.toLowerCase();
+      let child = node.children.get(acc);
+      if (!child) {
+        child = { name: part, path: acc, count: 0, children: new Map() };
+        node.children.set(acc, child);
+      }
+      child.count++;
+      node = child;
+    }
+  }
+  return roots;
+}
+
+function selectFolder(prefix) {
+  folderPrefix = prefix || '';
+  if (folderPrefix) {
+    const root = longestRoot(folderPrefix);
+    if (root) {
+      expandedDirs.add(root);
+      let acc = root;
+      const rest = folderPrefix.slice(root.length + 1);
+      if (rest) {
+        for (const part of rest.split('/')) {
+          acc += '/' + part;
+          expandedDirs.add(acc);
+        }
+      }
+    }
+  }
+  renderExplorer();
+  restyle();
+  refreshList(true);
+  updateStatus();
+  if (params && params.view === 'map' && starmap) requestAnimationFrame(() => starmap.fit());
+}
+
+function renderTreeNode(node, depth) {
+  const wrap = document.createElement('div');
+  wrap.className = 'tree-node';
+  const row = document.createElement('div');
+  row.className = 'tree-row' + (folderPrefix === node.path ? ' on' : '');
+  row.style.paddingLeft = `${depth * 14}px`;
+  const twist = document.createElement('button');
+  twist.type = 'button';
+  twist.className = 'tree-twist';
+  const hasKids = node.children.size > 0;
+  twist.textContent = hasKids ? (expandedDirs.has(node.path) ? '▾' : '▸') : '';
+  twist.disabled = !hasKids;
+  twist.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!hasKids) return;
+    if (expandedDirs.has(node.path)) expandedDirs.delete(node.path);
+    else expandedDirs.add(node.path);
+    renderExplorer();
+  });
+  const label = document.createElement('button');
+  label.type = 'button';
+  label.className = 'tree-name';
+  label.textContent = node.name;
+  label.title = node.path;
+  label.addEventListener('click', () => selectFolder(node.path));
+  const count = document.createElement('span');
+  count.className = 'tree-count';
+  count.textContent = node.count ? String(node.count) : '';
+  row.append(twist, label, count);
+  wrap.appendChild(row);
+  if (hasKids && expandedDirs.has(node.path)) {
+    const kids = [...node.children.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+    for (const kid of kids) wrap.appendChild(renderTreeNode(kid, depth + 1));
+  }
+  return wrap;
+}
+
+function renderExplorer() {
+  const host = $('folderTree');
+  if (!host) return;
+  if (folderPrefix && !longestRoot(folderPrefix)) folderPrefix = '';
+  const forest = buildForest();
+  for (const node of forest) {
+    if (!seenRoots.has(node.path)) {
+      seenRoots.add(node.path);
+      expandedDirs.add(node.path);
+    }
+  }
+  const scroll = $('explorerScroll');
+  const top = scroll ? scroll.scrollTop : 0;
+  host.replaceChildren();
+  const all = document.createElement('button');
+  all.type = 'button';
+  all.className = 'tree-all' + (folderPrefix ? '' : ' on');
+  all.textContent = 'All';
+  all.addEventListener('click', () => selectFolder(''));
+  host.appendChild(all);
+  for (const node of forest) host.appendChild(renderTreeNode(node, 0));
+  if (scroll) scroll.scrollTop = top;
+}
+
+function renderExcluded() {
+  const wrap = $('excludedWrap');
+  const ul = $('excludedList');
+  if (!wrap || !ul) return;
+  const paths = [...excludedPaths].filter(Boolean).sort((a, b) => a.localeCompare(b));
+  wrap.hidden = paths.length === 0;
+  ul.replaceChildren();
+  for (const p of paths) {
+    const li = document.createElement('li');
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = p.split(/[/\\]/).pop();
+    name.title = p;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = 'Restore';
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      restoreExcluded([p]);
+    });
+    li.append(name, btn);
+    ul.appendChild(li);
+  }
+}
+
+async function excludeSamples(paths) {
+  try {
+    const next = await api.excludeSamples(paths);
+    excludedPaths = new Set(next);
+    for (const p of paths) selectedPaths.delete(p);
+    if (selectAnchor && !selectedPaths.has(selectAnchor)) selectAnchor = null;
+    renderExcluded();
+  } catch (e) {
+    showNotice({ msg: `Couldn't exclude: ${e.message}` });
+  }
+}
+
+async function restoreExcluded(paths) {
+  try {
+    const next = await api.restoreSamples(paths);
+    excludedPaths = new Set(next);
+    renderExcluded();
+  } catch (e) {
+    showNotice({ msg: `Couldn't restore: ${e.message}` });
+  }
+}
+
+async function transcribeSamples(paths) {
+  try {
+    const result = await api.transcribe(paths);
+    const n = result && result.transcribed ? result.transcribed : 0;
+    const failed = result && result.failed ? result.failed : 0;
+    showNotice({
+      msg: failed
+        ? `Transcribed ${n}. ${failed} failed${result.error ? `: ${result.error}` : ''}.`
+        : `Transcribed ${n} sample${n === 1 ? '' : 's'}. Search matches the lyric text.`,
+    });
+  } catch (e) {
+    showNotice({ msg: `Couldn't transcribe: ${e.message}` });
+  }
 }
 
 // ------------------------------------------------------------ axes mode layout
@@ -449,9 +818,9 @@ function rebuildTagColors() {
   genreColors = dataset && dataset.genres ? hueMap(dataset.genres) : new Map();
 }
 
-// brand gradient: low = deep red-orange, high = bright orange
+// brand gradient: low = deep orange, high = pale yellow
 function stellarColor(t) {
-  const lo = [1.0, 0.20, 0.0], mid = [1.0, 0.45, 0.05], hi = [1.0, 0.70, 0.25];
+  const lo = [1.0, 0.35, 0.12], mid = [1.0, 0.76, 0.18], hi = [1.0, 0.95, 0.72];
   const mix = (a, b, u) => a.map((v, i) => v + (b[i] - v) * u);
   return t < 0.5 ? mix(lo, mid, t * 2) : mix(mid, hi, (t - 0.5) * 2);
 }
@@ -496,6 +865,10 @@ function restyle() {
 
 function sampleVisible(i) {
   if (!dataset) return true;
+  if (folderPrefix) {
+    const p = normPath(dataset.paths[i]);
+    if (p !== folderPrefix && !p.startsWith(folderPrefix + '/')) return false;
+  }
   if (activePlaylistId) {
     const pl = playlists.find((p) => p.id === activePlaylistId);
     if (pl) {
@@ -515,6 +888,9 @@ function sampleVisible(i) {
     const g = (dataset.genres && dataset.genres[i]) || '';
     if (!filterGenre.has(g)) return false;
   }
+  const maxOn = !params || params.maxDurationOn !== false;
+  const maxSec = params && params.maxDuration != null ? params.maxDuration : 59;
+  if (!ListControls.withinMaxDuration(dataset.features.duration[i], maxOn, maxSec)) return false;
   if (!filterText) return true;
   const kind = dataset.kinds && dataset.kinds[i];
   const bpm = dataset.bpms && dataset.bpms[i];
@@ -525,6 +901,7 @@ function sampleVisible(i) {
     dataset.genres && dataset.genres[i] || '',
     kind === 'loop' ? 'loop' : kind === 'oneshot' ? 'one-shot oneshot' : '',
     bpm != null ? `${bpm} bpm` : '',
+    dataset.lyrics && dataset.lyrics[i] || '',
   ].join(' ').toLowerCase();
   return hay.includes(filterText);
 }
@@ -563,9 +940,18 @@ function fillChipRow(el, counts, selected, order, labels) {
   if (heading && heading.tagName === 'H3') heading.hidden = empty;
 }
 
+function scrollTagCols(dy) {
+  for (const id of ['filterInstr', 'filterGenre']) {
+    const el = $(id);
+    if (el) el.scrollTop += dy;
+  }
+}
+
 function renderTagFilters() {
-  const kinds = tagCounts((i) => dataset.kinds && dataset.kinds[i]);
-  fillChipRow($('filterKind'), kinds, filterKind, ['oneshot', 'loop'], { oneshot: 'One-shot', loop: 'Loop' });
+  const oneshot = $('kindOneshot');
+  const loop = $('kindLoop');
+  if (oneshot) oneshot.classList.toggle('on', filterKind.has('oneshot'));
+  if (loop) loop.classList.toggle('on', filterKind.has('loop'));
   fillChipRow($('filterInstr'), tagCounts((i) => dataset.categories && dataset.categories[i]), filterInstr);
   fillChipRow($('filterGenre'), tagCounts((i) => dataset.genres && dataset.genres[i]), filterGenre);
   const active = filterKind.size + filterInstr.size + filterGenre.size;
@@ -573,8 +959,18 @@ function renderTagFilters() {
 }
 
 function bindTagFilters() {
+  for (const id of ['kindOneshot', 'kindLoop']) {
+    $(id).addEventListener('click', () => {
+      const key = $(id).dataset.kind;
+      if (filterKind.has(key)) filterKind.delete(key);
+      else filterKind.add(key);
+      renderTagFilters();
+      restyle();
+      refreshList(true);
+      updateStatus();
+    });
+  }
   const rows = [
-    ['filterKind', filterKind],
     ['filterInstr', filterInstr],
     ['filterGenre', filterGenre],
   ];
@@ -588,6 +984,7 @@ function bindTagFilters() {
       renderTagFilters();
       restyle();
       refreshList(true);
+      updateStatus();
     });
   }
 }
@@ -670,15 +1067,78 @@ function renderListWindow() {
     const idx = listFiltered[start + r];
     paintListRow(rowsEl.children[r], idx);
   }
+  syncHeaderCheck();
+}
+
+function syncHeaderCheck() {
+  const box = $('listSelectAll');
+  if (!box) return;
+  const visible = dataset ? listFiltered.map((i) => dataset.paths[i]) : [];
+  const state = ListControls.headerCheckState(selectedPaths, visible);
+  box.checked = state === 'all' && visible.length > 0;
+  box.indeterminate = state === 'some';
+}
+
+function onHeaderCheckClick(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  if (!dataset) return;
+  const visible = listFiltered.map((i) => dataset.paths[i]);
+  const state = ListControls.headerCheckState(selectedPaths, visible);
+  if (state === 'all') {
+    for (const p of visible) selectedPaths.delete(p);
+  } else {
+    for (const p of visible) selectedPaths.add(p);
+    if (visible.length) selectAnchor = visible[visible.length - 1];
+  }
+  renderListWindow();
+}
+
+function affectedPaths(idx) {
+  if (!dataset || !Number.isFinite(idx) || idx < 0) return [];
+  return ListControls.batchPaths(selectedPaths, dataset.paths[idx]).filter((p) => libraryPaths.has(p));
+}
+
+function onCheckClick(box, shiftKey) {
+  const row = box.closest('.list-row');
+  if (!row || !dataset) return;
+  const idx = parseInt(row.dataset.idx, 10);
+  const path = dataset.paths[idx];
+  if (!path) return;
+  const ordered = listFiltered.map((i) => dataset.paths[i]);
+  if (shiftKey && selectAnchor) {
+    selectedPaths = ListControls.rangeSelect(selectedPaths, ordered, selectAnchor, path);
+  } else if (selectedPaths.has(path)) {
+    selectedPaths.delete(path);
+    selectAnchor = path;
+  } else {
+    selectedPaths.add(path);
+    selectAnchor = path;
+  }
+  renderListWindow();
 }
 
 function makeListRow() {
   const row = document.createElement('div');
   row.className = 'list-row';
+  const check = document.createElement('input');
+  check.type = 'checkbox';
+  check.className = 'list-check';
+  check.tabIndex = -1;
+  check.title = 'Select sample';
   const canvas = document.createElement('canvas');
   canvas.width = LIST_WAVE_W * 2;
   canvas.height = LIST_WAVE_H * 2;
   canvas.draggable = false;
+  const vol = document.createElement('input');
+  vol.type = 'range';
+  vol.className = 'list-vol';
+  vol.min = '0';
+  vol.max = '100';
+  vol.step = '1';
+  vol.value = '100';
+  vol.tabIndex = -1;
+  vol.title = 'Sample volume';
   const dur = document.createElement('div');
   dur.className = 'list-dur';
   const name = document.createElement('div');
@@ -689,13 +1149,33 @@ function makeListRow() {
   bpm.className = 'list-bpm';
   const tags = document.createElement('div');
   tags.className = 'list-tags';
+  const actions = document.createElement('div');
+  actions.className = 'list-actions';
+  const sectionBtn = document.createElement('button');
+  sectionBtn.className = 'list-section-btn';
+  sectionBtn.type = 'button';
+  sectionBtn.tabIndex = -1;
+  sectionBtn.textContent = '✂';
+  sectionBtn.title = 'Edit section';
   const edit = document.createElement('button');
   edit.className = 'list-edit-btn';
   edit.type = 'button';
   edit.tabIndex = -1;
   edit.textContent = '✎';
-  row.append(canvas, dur, name, kind, bpm, tags, edit);
+  edit.title = 'Edit tags';
+  const fav = document.createElement('button');
+  fav.className = 'list-fav-btn';
+  fav.type = 'button';
+  fav.tabIndex = -1;
+  fav.title = 'Add to favorites';
+  fav.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
+  actions.append(sectionBtn, edit, fav);
+  row.append(check, canvas, vol, dur, name, kind, bpm, tags, actions);
   row.addEventListener('change', (e) => {
+    if (e.target.classList.contains('list-vol')) {
+      flushVolumeSave();
+      return;
+    }
     const sel = e.target.closest('.list-edit-kind, .list-edit-instr, .list-edit-genre');
     if (sel) commitRowTags(row);
   });
@@ -739,28 +1219,85 @@ async function commitRowTags(row) {
   const kind = row.querySelector('.list-edit-kind').value;
   const instrument = row.querySelector('.list-edit-instr').value;
   const genre = row.querySelector('.list-edit-genre').value;
-  dataset.kinds[idx] = kind;
-  dataset.categories[idx] = instrument === '—' ? '—' : instrument;
-  dataset.genres[idx] = genre === '—' ? '—' : genre;
-  if (kind !== 'loop') dataset.bpms[idx] = null;
+  const paths = affectedPaths(idx);
+  for (const p of paths) {
+    const i = dataset.paths.indexOf(p);
+    if (i < 0) continue;
+    dataset.kinds[i] = kind;
+    dataset.categories[i] = instrument === '—' ? '—' : instrument;
+    dataset.genres[i] = genre === '—' ? '—' : genre;
+    if (kind !== 'loop') dataset.bpms[i] = null;
+  }
   try {
-    await api.setSampleTags(dataset.paths[idx], { kind, instrument, genre });
+    await api.setSampleTags(paths, { kind, instrument, genre });
   } catch (e) {
     showNotice({ msg: `Couldn't save tags: ${e.message}` });
   }
   renderTagFilters();
   restyle();
+  renderListWindow();
+}
+
+async function cycleKindAt(idx) {
+  if (!dataset || !Number.isFinite(idx)) return;
+  const kind = dataset.kinds ? dataset.kinds[idx] : null;
+  if (!ListControls.isCyclableKind(kind)) return;
+  const next = ListControls.cycleKind(kind);
+  const paths = affectedPaths(idx);
+  for (const p of paths) {
+    const i = dataset.paths.indexOf(p);
+    if (i < 0) continue;
+    dataset.kinds[i] = next;
+    if (next !== 'loop') dataset.bpms[i] = null;
+  }
+  renderTagFilters();
+  restyle();
+  renderListWindow();
+  try {
+    await api.setSampleTags(paths, { kind: next });
+  } catch (e) {
+    showNotice({ msg: `Couldn't save tags: ${e.message}` });
+  }
+}
+
+function sampleVolume(idx) {
+  const arr = dataset && dataset.volumes;
+  const v = arr ? arr[idx] : 1;
+  return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 1;
 }
 
 function paintListRow(row, idx) {
   row.dataset.idx = String(idx);
+  const path = dataset.paths[idx];
   row.classList.toggle('playing', idx === playingIdx);
+  row.classList.toggle('selected', selectedPaths.has(path));
+  row.classList.toggle('sectioning', path === sectionEditPath);
+  const secBtn = row.querySelector('.list-section-btn');
+  const secState = sectionByPath.get(path);
+  secBtn.title = secState && secState.rate !== 1
+    ? `Edit section · ${SectionEditor.formatRate(secState.rate)}`
+    : 'Edit section';
+  const check = row.querySelector('.list-check');
+  check.checked = selectedPaths.has(path);
+  const vol = row.querySelector('.list-vol');
+  const pct = Math.round(sampleVolume(idx) * 100);
+  if (document.activeElement !== vol) vol.value = String(pct);
+  vol.title = `Sample volume ${pct}%`;
   drawWaveform(row.querySelector('canvas'), idx);
+  const favBtn = row.querySelector('.list-fav-btn');
+  const favSet = playlistPathSets.get('pl_favorites');
+  const isFav = favSet && favSet.has(dataset.paths[idx]);
+  favBtn.classList.toggle('active', !!isFav);
+  const favCount = selectedPaths.has(path) ? selectedPaths.size : 1;
+  favBtn.title = isFav
+    ? (favCount > 1 ? `Remove ${favCount} samples from favorites` : 'Remove from favorites')
+    : (favCount > 1 ? `Add ${favCount} samples to favorites` : 'Add to favorites');
   const dur = dataset.features.duration[idx];
   row.querySelector('.list-dur').textContent = dur != null ? formatDur(dur) : '—';
   const name = row.querySelector('.list-name');
   name.textContent = dataset.names[idx];
-  name.title = dataset.paths[idx];
+  const lyricLine = dataset.lyrics && dataset.lyrics[idx];
+  name.title = lyricLine ? `${dataset.paths[idx]}\n${lyricLine}` : dataset.paths[idx];
   const kind = dataset.kinds ? dataset.kinds[idx] : null;
   const kindEl = row.querySelector('.list-kind');
   const bpm = dataset.bpms ? dataset.bpms[idx] : null;
@@ -771,8 +1308,10 @@ function paintListRow(row, idx) {
 
   const editing = idx === editingIdx;
   row.classList.toggle('editing', editing);
+  const cyclable = ListControls.isCyclableKind(kind);
   if (editing) {
-    kindEl.classList.remove('loop');
+    kindEl.classList.remove('loop', 'cyclable');
+    kindEl.title = '';
     kindEl.replaceChildren(makeTagSelect('list-edit-kind', ['oneshot', 'loop'], kind === 'loop' ? 'loop' : 'oneshot'));
     // relabel the kind select options for readability
     const ks = kindEl.querySelector('select');
@@ -788,6 +1327,8 @@ function paintListRow(row, idx) {
 
   kindEl.textContent = kind === 'loop' ? 'Loop' : kind === 'oneshot' ? 'One-shot' : '—';
   kindEl.classList.toggle('loop', kind === 'loop');
+  kindEl.classList.toggle('cyclable', cyclable);
+  kindEl.title = cyclable ? 'Double-click to cycle loop / one-shot' : '';
   bpmEl.textContent = kind === 'loop' && bpm != null ? String(bpm) : '—';
   tags.classList.remove('edit');
   tags.replaceChildren();
@@ -834,7 +1375,7 @@ function drawWaveform(canvas, idx) {
   ctx.fillRect(0, 0, w, h);
   const mid = h / 2;
   const peaks = dataset.peaks;
-  ctx.fillStyle = '#fc3b00';
+  ctx.fillStyle = '#ffc107';
   if (!peaks) {
     ctx.fillRect(0, mid - 1, w, 2);
     return;
@@ -848,6 +1389,28 @@ function drawWaveform(canvas, idx) {
     ctx.fillRect(i * barW, mid - bh / 2, Math.max(1, barW - 0.5), bh);
   }
   ctx.globalAlpha = 1;
+  const sec = sectionForIdx(idx);
+  if (sec && sec.end - sec.start < 0.999) {
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+    ctx.fillRect(0, 0, sec.start * w, h);
+    ctx.fillRect(sec.end * w, 0, Math.max(0, 1 - sec.end) * w, h);
+    ctx.fillStyle = '#fff6ea';
+    ctx.fillRect(Math.round(sec.start * w), 0, 1, h);
+    ctx.fillRect(Math.max(0, Math.round(sec.end * w) - 1), 0, 1, h);
+  }
+  if (idx !== playingIdx || (!playBuf && scrubFrac == null && !playPending)) return;
+  let frac = 0;
+  if (scrubFrac != null) frac = scrubFrac;
+  else if (playBuf && playBuf.duration > 0) frac = currentPlaySec() / playBuf.duration;
+  frac = Math.min(1, Math.max(0, frac));
+  const x = frac * w;
+  const trackH = 6;
+  ctx.fillStyle = 'rgba(243, 230, 212, 0.2)';
+  ctx.fillRect(0, h - trackH, w, trackH);
+  ctx.fillStyle = '#ffc107';
+  ctx.fillRect(0, h - trackH, x, trackH);
+  ctx.fillStyle = '#fff6ea';
+  ctx.fillRect(Math.max(0, Math.round(x) - 1), 0, 2, h);
 }
 
 function bindListPointer() {
@@ -857,6 +1420,30 @@ function bindListPointer() {
   let dragStarted = false;
 
   rowsEl.addEventListener('click', (e) => {
+    const box = e.target.closest('.list-check');
+    if (box) {
+      e.preventDefault();
+      e.stopPropagation();
+      onCheckClick(box, e.shiftKey);
+      return;
+    }
+    const secBtn = e.target.closest('.list-section-btn');
+    if (secBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const row = secBtn.closest('.list-row');
+      if (!row) return;
+      openSectionEditor(parseInt(row.dataset.idx, 10));
+      return;
+    }
+    const fav = e.target.closest('.list-fav-btn');
+    if (fav) {
+      e.stopPropagation();
+      const row = fav.closest('.list-row');
+      if (!row) return;
+      toggleFavorite(parseInt(row.dataset.idx, 10));
+      return;
+    }
     const btn = e.target.closest('.list-edit-btn');
     if (!btn) return;
     e.stopPropagation();
@@ -867,14 +1454,40 @@ function bindListPointer() {
     else openRowEditor(idx);
   });
 
+  rowsEl.addEventListener('dblclick', (e) => {
+    const kindEl = e.target.closest('.list-kind');
+    if (!kindEl || e.target.closest('select')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const row = kindEl.closest('.list-row');
+    if (!row) return;
+    cycleKindAt(parseInt(row.dataset.idx, 10));
+  });
+
+  rowsEl.addEventListener('input', (e) => {
+    if (!e.target.classList.contains('list-vol')) return;
+    const row = e.target.closest('.list-row');
+    if (!row) return;
+    applyVolume(parseInt(row.dataset.idx, 10), parseInt(e.target.value, 10) / 100);
+  });
+
+  rowsEl.addEventListener('pointerdown', (e) => {
+    const canvas = e.target.closest('canvas');
+    if (!canvas || e.button !== 0) return;
+    const row = canvas.closest('.list-row');
+    if (!row) return;
+    e.preventDefault();
+    e.stopPropagation();
+    beginScrub(parseInt(row.dataset.idx, 10), canvas, e);
+  });
+
   rowsEl.addEventListener('mousedown', (e) => {
-    if (e.button === 2) return;
-    if (e.target.closest('select')) return;
-    if (e.target.closest('.list-edit-btn')) return;
+    if (e.button !== 0) return;
     const editRow = e.target.closest('.list-row');
-    if (editingIdx >= 0 && (!editRow || parseInt(editRow.dataset.idx, 10) !== editingIdx)) {
-      closeRowEditor();
+    if (editingIdx >= 0 && !e.target.closest('select')) {
+      if (!editRow || parseInt(editRow.dataset.idx, 10) !== editingIdx) closeRowEditor();
     }
+    if (e.target.closest('.list-check, .list-vol, .list-kind, select, .list-edit-btn, .list-section-btn, .list-fav-btn, canvas')) return;
     const chip = e.target.closest('.list-tags span');
     if (chip && chip.dataset.val) {
       toggleListTag(chip);
@@ -948,11 +1561,17 @@ function handleHover(idx, mx, my) {
   if (f.pitch[idx] != null) parts.push(noteName(f.pitch[idx]));
   if (f.brightness[idx] != null) parts.push(`${Math.round(Math.pow(2, f.brightness[idx]))} Hz`);
   if (f.loudness[idx] != null) parts.push(`${f.loudness[idx].toFixed(1)} dB`);
-  tip.innerHTML = `<div class="t-name"></div><div class="t-meta"></div>`;
+  tip.innerHTML = `<div class="t-name"></div><div class="t-meta"></div><div class="t-lyrics" hidden></div>`;
   tip.querySelector('.t-name').textContent = dataset.names[idx];
   tip.querySelector('.t-meta').textContent = `${dataset.folders[idx]}  ·  ${parts.join('  ·  ')}`;
+  const lyrics = dataset.lyrics && dataset.lyrics[idx];
+  const lyricEl = tip.querySelector('.t-lyrics');
+  if (lyrics) {
+    lyricEl.hidden = false;
+    lyricEl.textContent = lyrics;
+  }
   tip.hidden = false;
-  const wrap = $('mapWrap');
+  const wrap = $('stage') || $('mapWrap');
   const tw = tip.offsetWidth, th = tip.offsetHeight;
   let x = mx + 16, y = my + 14;
   if (x + tw > wrap.clientWidth - 8) x = mx - tw - 12;
@@ -967,37 +1586,264 @@ function handleHover(idx, mx, my) {
 let audioCtx = null;
 let currentSource = null;
 let masterGain = null;
+let sampleGain = null;
+let playBuf = null;
+let playOffset = 0;
+let playStartedAt = 0;
+let queuedFrac = 0;
+let scrubFrac = null;
+let scrubbing = false;
+let scrubMove = null;
+let scrubUp = null;
+let playheadRaf = 0;
 let playGen = 0;
 let playPending = false;
+let paused = false;
+let volumeSaveTimer = null;
+let volumeSaveGen = 0;
 
 function clearPlayingHighlight() {
   playingIdx = -1;
   if (starmap) starmap.setPlaying(-1);
   if (params && params.view === 'list') renderListWindow();
+  syncNowPlaying();
+}
+
+function ensureAudio() {
+  if (!audioCtx) audioCtx = new AudioContext();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  if (!masterGain) {
+    masterGain = audioCtx.createGain();
+    masterGain.gain.value = params.volume == null ? 0.9 : params.volume;
+    masterGain.connect(audioCtx.destination);
+  }
+  return audioCtx;
 }
 
 function stopSource() {
   if (currentSource) {
     currentSource.onended = null;
     try { currentSource.stop(); } catch { /* already stopped */ }
+    try { currentSource.disconnect(); } catch { /* already disconnected */ }
     currentSource = null;
   }
-  masterGain = null;
+  if (sampleGain) {
+    try { sampleGain.disconnect(); } catch { /* already disconnected */ }
+    sampleGain = null;
+  }
+}
+
+function endScrubListeners() {
+  if (scrubMove) window.removeEventListener('pointermove', scrubMove);
+  if (scrubUp) window.removeEventListener('pointerup', scrubUp);
+  scrubMove = null;
+  scrubUp = null;
+}
+
+function stopPlayhead() {
+  if (playheadRaf) cancelAnimationFrame(playheadRaf);
+  playheadRaf = 0;
 }
 
 function stopAudio() {
   playGen++;
   playPending = false;
+  paused = false;
   playlistPlayQueue = null;
   playlistPlayPos = -1;
+  scrubbing = false;
+  scrubFrac = null;
+  queuedFrac = 0;
+  auditionMode = null;
+  playBuf = null;
+  endScrubListeners();
   stopSource();
+  stopPlayhead();
   clearPlayingHighlight();
+  syncTransportButtons();
 }
 
-async function handleClick(idx) {
-  if (!dataset) return;
-  if (playingIdx === idx && (currentSource || playPending)) {
-    stopAudio();
+function pauseAudio() {
+  if (!dataset || !sectionEditPath) return;
+  const idx = dataset.paths.indexOf(sectionEditPath);
+  if (idx < 0 || playingIdx !== idx) return;
+  pauseTransport();
+}
+
+function pauseTransport() {
+  if (playingIdx < 0) return;
+  if (paused) {
+    if (!playBuf) return;
+    beginSource(playBuf, playOffset, playGen, { resume: true });
+    syncNowPlaying();
+    return;
+  }
+  if (!currentSource) return;
+  playOffset = currentPlaySec();
+  playGen++;
+  stopSource();
+  stopPlayhead();
+  playPending = false;
+  paused = true;
+  paintPlayingWave();
+  syncTransportButtons();
+  syncNowPlaying();
+}
+
+function syncTransportButtons() {
+  const btn = $('sePause');
+  if (!btn) return;
+  const onThis = !!(sectionEditPath && dataset && playingIdx >= 0 && dataset.paths[playingIdx] === sectionEditPath);
+  btn.textContent = paused && onThis ? 'Resume' : 'Pause';
+}
+
+function currentPlaySec() {
+  if (!playBuf) return 0;
+  if (!currentSource || !audioCtx) return playOffset;
+  const rate = currentSource.playbackRate ? (currentSource.playbackRate.value || 1) : 1;
+  let t = playOffset + (audioCtx.currentTime - playStartedAt) * rate;
+  if (currentSource.loop && playBuf.duration > 0) {
+    const start = currentSource.loopStart || 0;
+    const end = currentSource.loopEnd > start ? currentSource.loopEnd : playBuf.duration;
+    const span = end - start;
+    if (span > 0 && t >= end) t = start + ((t - start) % span);
+  }
+  return Math.min(playBuf.duration, Math.max(0, t));
+}
+
+function paintPlayingWave() {
+  if (sectionEditPath && params && params.view === 'editor') drawSectionWave();
+  syncNowPlaying();
+  if (!params || params.view !== 'list' || !$('listRows')) return;
+  for (const row of $('listRows').children) {
+    if (parseInt(row.dataset.idx, 10) === playingIdx) {
+      drawWaveform(row.querySelector('canvas'), playingIdx);
+      return;
+    }
+  }
+}
+
+function kickPlayhead() {
+  if (playheadRaf) return;
+  const loop = () => {
+    if (playingIdx < 0 || (!currentSource && !playPending && scrubFrac == null)) {
+      playheadRaf = 0;
+      return;
+    }
+    paintPlayingWave();
+    playheadRaf = requestAnimationFrame(loop);
+  };
+  playheadRaf = requestAnimationFrame(loop);
+}
+
+function beginSource(buf, offsetSec, gen, opts) {
+  const resume = !!(opts && opts.resume);
+  ensureAudio();
+  stopSource();
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  sampleGain = audioCtx.createGain();
+  sampleGain.gain.value = playingIdx >= 0 ? sampleVolume(playingIdx) : 1;
+  src.connect(sampleGain).connect(masterGain);
+  src.onended = () => onSourceEnded(gen);
+  const dur = buf.duration || 0;
+  const bounds = sectionBounds(playingIdx, dur);
+  // One playbackRate on the source. A looped section uses the same rate as the rest of this sample.
+  const rate = bounds ? SectionEditor.clampRate(bounds.rate) : 1;
+  src.playbackRate.value = rate;
+  let t = Math.max(0, Math.min(offsetSec, Math.max(0, dur - 0.01)));
+  const inEditor = !!(params && params.view === 'editor' && sectionEditPath
+    && dataset && playingIdx >= 0 && dataset.paths[playingIdx] === sectionEditPath);
+  const trimmed = !!(bounds && SectionEditor.isTrimFraction(bounds.start, bounds.end) && bounds.endSec > bounds.startSec);
+  if (bounds && bounds.loop && bounds.endSec > bounds.startSec) {
+    src.loop = true;
+    src.loopStart = bounds.startSec;
+    src.loopEnd = bounds.endSec;
+    t = SectionEditor.loopStartOffset(bounds.startSec, bounds.endSec, t);
+    src.start(0, t);
+  } else if (trimmed && (auditionMode === 'section' || !inEditor)) {
+    let start;
+    if (resume) start = Math.min(bounds.endSec - 0.01, Math.max(bounds.startSec, t));
+    else if (t < bounds.startSec || t >= bounds.endSec || auditionMode === 'section') {
+      start = SectionEditor.loopStartOffset(bounds.startSec, bounds.endSec, bounds.startSec);
+    } else start = t;
+    t = start;
+    src.start(0, t, Math.max(0.01, bounds.endSec - start));
+  } else {
+    src.start(0, t);
+  }
+  currentSource = src;
+  playOffset = t;
+  playStartedAt = audioCtx.currentTime;
+  playPending = false;
+  paused = false;
+  kickPlayhead();
+  syncTransportButtons();
+}
+
+function onSourceEnded(gen) {
+  if (gen !== playGen) return;
+  currentSource = null;
+  if (sampleGain) {
+    try { sampleGain.disconnect(); } catch { /* already disconnected */ }
+    sampleGain = null;
+  }
+  playPending = false;
+  if (playlistPlayQueue && playlistPlayPos >= 0) {
+    const nextPos = playlistPlayPos + 1;
+    if (nextPos < playlistPlayQueue.length) {
+      playlistPlayPos = nextPos;
+      const nextIdx = playlistPlayQueue[nextPos];
+      playingIdx = -1;
+      handleClick(nextIdx);
+      return;
+    }
+  }
+  playBuf = null;
+  clearPlayingHighlight();
+  syncTransportButtons();
+}
+
+function seekFractionFor(idx, fraction) {
+  const sec = sectionForIdx(idx);
+  if (sec && sec.loop && sec.end > sec.start) return Math.min(sec.end, Math.max(sec.start, fraction));
+  return fraction;
+}
+
+function seekPlayback(fraction) {
+  if (!playBuf || playingIdx < 0) return;
+  const gen = playGen;
+  const frac = seekFractionFor(playingIdx, fraction);
+  beginSource(playBuf, ListControls.scrubSeconds(frac, playBuf.duration), gen);
+}
+
+async function loadAudioBuffer(idx) {
+  const bytes = await api.readAudio(dataset.paths[idx]);
+  ensureAudio();
+  const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  try {
+    return await audioCtx.decodeAudioData(ab);
+  } catch {
+    // Chromium rejects ADPCM, A-law/mu-law and MP3-in-WAV; the main process
+    // decodes those itself (mono) so they can still be auditioned
+    const pcm = await api.decodeAudio(dataset.paths[idx]);
+    const data = pcm.data instanceof Float32Array ? pcm.data : new Float32Array(pcm.data.buffer || pcm.data);
+    const buf = audioCtx.createBuffer(1, data.length, pcm.sr);
+    buf.copyToChannel(data, 0);
+    return buf;
+  }
+}
+
+async function startPlayback(idx, frac, mode) {
+  if (!dataset || idx < 0 || idx >= dataset.n) return;
+  setFocus(idx);
+  paused = false;
+  auditionMode = mode || null;
+  queuedFrac = Math.min(1, Math.max(0, frac || 0));
+  if (playingIdx === idx && playBuf && !playPending) {
+    seekPlayback(queuedFrac);
+    if (starmap) starmap.setPlaying(idx);
+    paintPlayingWave();
     return;
   }
   playGen++;
@@ -1005,57 +1851,160 @@ async function handleClick(idx) {
   stopSource();
   playingIdx = idx;
   playPending = true;
-  starmap.setPlaying(idx);
+  playBuf = null;
+  if (starmap) starmap.setPlaying(idx);
   if (params.view === 'list') renderListWindow();
+  kickPlayhead();
   try {
-    const bytes = await api.readAudio(dataset.paths[idx]);
-    if (!audioCtx) audioCtx = new AudioContext();
-    const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    let buf;
-    try {
-      buf = await audioCtx.decodeAudioData(ab);
-    } catch {
-      // Chromium rejects ADPCM, A-law/mu-law and MP3-in-WAV; the main process
-      // decodes those itself (mono) so they can still be auditioned
-      const pcm = await api.decodeAudio(dataset.paths[idx]);
-      const data = pcm.data instanceof Float32Array ? pcm.data : new Float32Array(pcm.data.buffer || pcm.data);
-      buf = audioCtx.createBuffer(1, data.length, pcm.sr);
-      buf.copyToChannel(data, 0);
-    }
+    const buf = await loadAudioBuffer(idx);
     if (gen !== playGen) return;
-    stopSource();
-    const src = audioCtx.createBufferSource();
-    src.buffer = buf;
-    const gain = audioCtx.createGain();
-    gain.gain.value = params.volume == null ? 0.9 : params.volume;
-    src.connect(gain).connect(audioCtx.destination);
-    src.onended = () => {
-      if (gen !== playGen) return;
-      currentSource = null;
-      masterGain = null;
-      playPending = false;
-      // sequential playlist playback: advance to next track
-      if (playlistPlayQueue && playlistPlayPos >= 0) {
-        const nextPos = playlistPlayPos + 1;
-        if (nextPos < playlistPlayQueue.length) {
-          playlistPlayPos = nextPos;
-          const nextIdx = playlistPlayQueue[nextPos];
-          playingIdx = -1; // clear so handleClick doesn't think it's a toggle-stop
-          handleClick(nextIdx);
-          return;
-        }
-      }
-      clearPlayingHighlight();
-    };
-    src.start();
-    currentSource = src;
-    masterGain = gain;
-    playPending = false;
+    playBuf = buf;
+    beginSource(buf, ListControls.scrubSeconds(queuedFrac, buf.duration), gen);
+    paintPlayingWave();
   } catch (e) {
     if (gen !== playGen) return;
     playPending = false;
     clearPlayingHighlight();
     showNotice({ kind: 'warn', msg: `Can't play ${dataset.names[idx]}: ${e.message}` });
+  }
+}
+
+function focusIndex() {
+  if (!dataset || !focusPath) return -1;
+  return dataset.paths.indexOf(focusPath);
+}
+
+function setFocus(idx) {
+  if (!dataset || idx < 0 || idx >= dataset.n) return;
+  focusPath = dataset.paths[idx];
+  syncNowPlaying();
+}
+
+function syncNowPlaying() {
+  const name = $('npName');
+  const canvas = $('npWave');
+  const play = $('npPlay');
+  const pause = $('npPause');
+  if (!name || !canvas || !play || !pause) return;
+  const idx = focusIndex();
+  if (idx < 0) {
+    name.textContent = 'Nothing selected';
+    name.title = '';
+    play.disabled = true;
+    pause.disabled = true;
+    play.classList.remove('on');
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    return;
+  }
+  name.textContent = dataset.names[idx];
+  name.title = dataset.paths[idx];
+  play.disabled = false;
+  const active = playingIdx === idx && (currentSource || paused);
+  pause.disabled = !active;
+  play.classList.toggle('on', active && !paused && !playPending);
+  drawWaveform(canvas, idx);
+}
+
+function handleClick(idx) {
+  if (!dataset || scrubbing) return;
+  setFocus(idx);
+  if (playingIdx === idx && (currentSource || playPending || paused)) {
+    stopAudio();
+    return;
+  }
+  startPlayback(idx, 0);
+}
+
+function canvasFraction(canvas, e) {
+  const rect = canvas.getBoundingClientRect();
+  return ListControls.scrubFraction(e.clientX - rect.left, rect.width);
+}
+
+function beginScrub(idx, canvas, e) {
+  if (!dataset || !Number.isFinite(idx)) return;
+  auditionMode = null;
+  endScrubListeners();
+  scrubbing = true;
+  scrubFrac = canvasFraction(canvas, e);
+  queuedFrac = scrubFrac;
+  if (playingIdx === idx && playBuf && !playPending) seekPlayback(scrubFrac);
+  else startPlayback(idx, scrubFrac);
+  paintPlayingWave();
+  let lastSeek = 0;
+  scrubMove = (ev) => {
+    if (!scrubbing) return;
+    const row = [...$('listRows').children].find((r) => parseInt(r.dataset.idx, 10) === idx);
+    const live = row ? row.querySelector('canvas') : canvas;
+    scrubFrac = canvasFraction(live, ev);
+    queuedFrac = scrubFrac;
+    const now = performance.now();
+    if (playingIdx === idx && playBuf && now - lastSeek > 50) {
+      lastSeek = now;
+      seekPlayback(scrubFrac);
+    }
+    paintPlayingWave();
+  };
+  scrubUp = () => {
+    endScrubListeners();
+    if (scrubbing && playingIdx === idx && playBuf && scrubFrac != null) seekPlayback(scrubFrac);
+    scrubbing = false;
+    scrubFrac = null;
+    paintPlayingWave();
+  };
+  window.addEventListener('pointermove', scrubMove);
+  window.addEventListener('pointerup', scrubUp);
+}
+
+function applyVolume(idx, value) {
+  if (!dataset || !Number.isFinite(idx)) return;
+  const level = Math.min(1, Math.max(0, value));
+  const paths = affectedPaths(idx);
+  for (const p of paths) {
+    const i = dataset.paths.indexOf(p);
+    if (i < 0) continue;
+    dataset.volumes[i] = level;
+    pendingVolumes.set(p, level);
+  }
+  for (const row of $('listRows').children) {
+    const i = parseInt(row.dataset.idx, 10);
+    if (!Number.isFinite(i) || !paths.includes(dataset.paths[i])) continue;
+    const slider = row.querySelector('.list-vol');
+    if (!slider) continue;
+    if (document.activeElement !== slider) slider.value = String(Math.round(level * 100));
+    slider.title = `Sample volume ${Math.round(level * 100)}%`;
+  }
+  if (sampleGain && audioCtx && playingIdx >= 0 && paths.includes(dataset.paths[playingIdx])) {
+    sampleGain.gain.setValueAtTime(level, audioCtx.currentTime);
+  }
+  scheduleVolumeSave();
+}
+
+function scheduleVolumeSave() {
+  clearTimeout(volumeSaveTimer);
+  volumeSaveTimer = setTimeout(() => flushVolumeSave(), 200);
+}
+
+async function flushVolumeSave() {
+  clearTimeout(volumeSaveTimer);
+  if (!pendingVolumes.size) return;
+  const gen = ++volumeSaveGen;
+  const groups = new Map();
+  for (const [p, v] of pendingVolumes) {
+    const stored = ListControls.volumeOverride(v);
+    const key = stored == null ? '1' : String(stored);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(p);
+  }
+  try {
+    for (const [key, paths] of groups) {
+      await api.setSampleTags(paths, { volume: key === '1' ? 1 : Number(key) });
+      if (gen !== volumeSaveGen) return;
+    }
+    if (gen !== volumeSaveGen) return;
+    pendingVolumes.clear();
+  } catch (e) {
+    showNotice({ msg: `Couldn't save volume: ${e.message}` });
   }
 }
 
@@ -1069,10 +2018,11 @@ function updateStatus() {
   const withEmb = dataset.hasEmb.filter(Boolean).length;
   let txt = `${dataset.n.toLocaleString()} samples`;
   if (withEmb) txt += `  ·  ${withEmb.toLocaleString()} with AI embedding`;
-  if (filterText) {
+  const lengthOn = params && params.maxDurationOn !== false;
+  if (filterText || lengthOn || filterKind.size || filterInstr.size || filterGenre.size || folderPrefix) {
     let vis = 0;
     for (let i = 0; i < dataset.n; i++) if (sampleVisible(i)) vis++;
-    txt += `  ·  ${vis.toLocaleString()} match filter`;
+    txt += `  ·  ${vis.toLocaleString()} shown`;
   }
   $('statusLeft').textContent = txt;
 }
@@ -1118,7 +2068,7 @@ function rebuildPlaylistPathSets() {
   }
 }
 
-function askName({ title, initial = '', confirmLabel = 'Create' }) {
+function askName({ title, initial = '', confirmLabel = 'Create', cancelLabel = 'Cancel', hideInput = false }) {
   return new Promise((resolve) => {
     const overlay = $('nameDialog');
     const input = $('nameDialogInput');
@@ -1126,11 +2076,14 @@ function askName({ title, initial = '', confirmLabel = 'Create' }) {
     const cancel = $('nameDialogCancel');
     $('nameDialogTitle').textContent = title;
     ok.textContent = confirmLabel;
+    cancel.textContent = cancelLabel;
     input.value = initial;
+    input.hidden = hideInput;
     overlay.hidden = false;
 
     const finish = (value) => {
       overlay.hidden = true;
+      input.hidden = false;
       overlay.removeEventListener('click', onOverlay);
       cancel.removeEventListener('click', onCancel);
       ok.removeEventListener('click', onOk);
@@ -1156,7 +2109,7 @@ function askName({ title, initial = '', confirmLabel = 'Create' }) {
     ok.addEventListener('click', onOk);
     input.addEventListener('keydown', onKey);
     document.addEventListener('keydown', onEsc, true);
-    requestAnimationFrame(() => { input.focus(); input.select(); });
+    requestAnimationFrame(() => { if (!hideInput) { input.focus(); input.select(); } });
   });
 }
 
@@ -1225,10 +2178,16 @@ function makePlaylistDropTarget(el, pl) {
     } catch { /* keep fallback */ }
     osDragPath = null;
     if (!dataset || !dataset.paths.includes(p)) return;
-    playlists = await api.playlistsAdd(pl.id, [p]);
+    const paths = selectedPaths.has(p)
+      ? [...selectedPaths].filter((x) => dataset.paths.includes(x))
+      : [p];
+    playlists = await api.playlistsAdd(pl.id, paths);
     rebuildPlaylistPathSets();
     renderPlaylists();
-    showNotice({ msg: `Added "${p.split(/[\\/]/).pop()}" to "${pl.name}"` });
+    const msg = paths.length > 1
+      ? `Added ${paths.length} samples to "${pl.name}"`
+      : `Added "${p.split(/[\\/]/).pop()}" to "${pl.name}"`;
+    showNotice({ msg });
   });
 }
 
@@ -1355,6 +2314,33 @@ function togglePlaylistFilter(id) {
   if (params.view === 'map') starmap.fit();
 }
 
+async function toggleFavorite(idx) {
+  if (!dataset || idx < 0 || idx >= dataset.paths.length) return;
+  const paths = affectedPaths(idx);
+  if (!paths.length) return;
+  const favSet = playlistPathSets.get('pl_favorites');
+  const isFav = favSet && favSet.has(dataset.paths[idx]);
+  if (isFav) {
+    playlists = await api.playlistsRemove('pl_favorites', paths);
+    showNotice({
+      msg: paths.length > 1
+        ? `Removed ${paths.length} samples from favorites`
+        : `Removed "${dataset.names[idx]}" from favorites`,
+    });
+  } else {
+    playlists = await api.playlistsAdd('pl_favorites', paths);
+    showNotice({
+      msg: paths.length > 1
+        ? `Added ${paths.length} samples to favorites`
+        : `Added "${dataset.names[idx]}" to favorites`,
+    });
+  }
+  rebuildPlaylistPathSets();
+  renderPlaylists();
+  restyle();
+  refreshList(false);
+}
+
 // ---- context menu (right-click on map or list) ----
 
 let ctxMenuIdx = -1;
@@ -1374,15 +2360,19 @@ function showContextMenu(idx, x, y) {
   const menu = $('ctxMenu');
   ctxMenuIdx = idx;
 
+  const paths = affectedPaths(idx);
   const items = [];
-  // "Add to playlist >" submenu
-  items.push({ label: 'Add to playlist\u2026', submenu: playlists.length ? playlists.map((pl) => ({
+  const addLabel = paths.length > 1 ? `Add ${paths.length} samples to playlist\u2026` : 'Add to playlist\u2026';
+  items.push({ label: addLabel, submenu: playlists.length ? playlists.map((pl) => ({
     label: `${pl.name} (${pl.paths.length})`,
     action: async () => {
-      playlists = await api.playlistsAdd(pl.id, [dataset.paths[idx]]);
+      playlists = await api.playlistsAdd(pl.id, paths);
       rebuildPlaylistPathSets();
       renderPlaylists();
-      showNotice({ msg: `Added "${dataset.names[idx]}" to "${pl.name}"` });
+      const msg = paths.length > 1
+        ? `Added ${paths.length} samples to "${pl.name}"`
+        : `Added "${dataset.names[idx]}" to "${pl.name}"`;
+      showNotice({ msg });
     },
   })) : [{ label: 'No playlists yet', disabled: true }] });
 
@@ -1390,15 +2380,16 @@ function showContextMenu(idx, x, y) {
   if (activePlaylistId) {
     const pl = playlists.find((p) => p.id === activePlaylistId);
     if (pl) {
-      const path = dataset.paths[idx];
-      if (pl.paths.includes(path)) {
-        items.push({ label: `Remove from "${pl.name}"`, action: async () => {
-          playlists = await api.playlistsRemove(pl.id, path);
+      const inPl = paths.filter((p) => pl.paths.includes(p));
+      if (inPl.length) {
+        const label = inPl.length > 1 ? `Remove ${inPl.length} samples from "${pl.name}"` : `Remove from "${pl.name}"`;
+        items.push({ label, action: async () => {
+          playlists = await api.playlistsRemove(pl.id, inPl);
           rebuildPlaylistPathSets();
           renderPlaylists();
           restyle();
           refreshList(true);
-          showNotice({ msg: `Removed from "${pl.name}"` });
+          showNotice({ msg: inPl.length > 1 ? `Removed ${inPl.length} samples from "${pl.name}"` : `Removed from "${pl.name}"` });
         }});
       }
     }
@@ -1412,6 +2403,15 @@ function showContextMenu(idx, x, y) {
     }
   }
 
+  items.push({ label: 'Edit section', action: () => openSectionEditor(idx) });
+  items.push({
+    label: paths.length > 1 ? `Exclude ${paths.length} samples from library` : 'Exclude from library',
+    action: () => excludeSamples(paths),
+  });
+  items.push({
+    label: paths.length > 1 ? `Transcribe lyrics (${paths.length})` : 'Transcribe lyrics',
+    action: () => transcribeSamples(paths),
+  });
   items.push({ label: 'Show in Explorer', action: () => api.reveal(dataset.paths[idx]) });
 
   // build menu DOM
@@ -1453,6 +2453,415 @@ function showContextMenu(idx, x, y) {
 }
 
 // ---- sequential playlist playback ----
+
+function sectionForIdx(idx) {
+  if (!dataset || !Number.isFinite(idx) || idx < 0 || idx >= dataset.n) return null;
+  const path = dataset.paths[idx];
+  if (path === sectionEditPath && sectionDraft && params && params.view === 'editor') return sectionDraft;
+  return sectionByPath.get(path) || null;
+}
+
+function sectionBounds(idx, duration) {
+  const sec = sectionForIdx(idx);
+  if (!sec) return null;
+  return { ...sec, ...SectionEditor.sectionSeconds(sec.start, sec.end, duration) };
+}
+
+function loadDraft(path) {
+  const applied = sectionByPath.get(path);
+  const clean = applied ? SectionEditor.normalizeSection(applied) : null;
+  sectionDraft = clean || { start: 0.25, end: 0.75, loop: true, rate: 1 };
+  sectionDraftDirty = false;
+}
+
+function ensureDraft() {
+  if (!sectionEditPath) return null;
+  if (!sectionDraft) loadDraft(sectionEditPath);
+  return sectionDraft;
+}
+
+function ensureSection(path) {
+  if (path && path === sectionEditPath) return ensureDraft();
+  return sectionByPath.get(path) || null;
+}
+
+function markDraftDirty() {
+  sectionDraftDirty = true;
+}
+
+async function confirmBoundaries() {
+  if (!sectionDraftDirty || !sectionEditPath || !sectionDraft) return;
+  const path = sectionEditPath;
+  const draft = {
+    start: sectionDraft.start,
+    end: sectionDraft.end,
+    loop: !!sectionDraft.loop,
+    rate: sectionDraft.rate,
+  };
+  sectionDraftDirty = false;
+  const idx = dataset ? dataset.paths.indexOf(path) : -1;
+  const name = idx >= 0 ? dataset.names[idx] : 'this sample';
+  const ok = await askName({
+    title: `Apply these boundaries to "${name}" in the library?`,
+    confirmLabel: 'Apply',
+    cancelLabel: "Don't apply",
+    hideInput: true,
+  });
+  if (ok == null) return;
+  const clean = SectionEditor.normalizeSection(draft);
+  if (!clean) return;
+  sectionByPath.set(path, clean);
+  try {
+    await api.setSection(path, clean);
+  } catch (e) {
+    showNotice({ msg: `Couldn't save boundaries: ${e.message}` });
+  }
+}
+
+async function openSectionEditor(idx) {
+  if (!dataset || !Number.isFinite(idx) || idx < 0 || idx >= dataset.n) return;
+  setFocus(idx);
+  const path = dataset.paths[idx];
+  if (params && params.view === 'editor' && sectionEditPath === path) {
+    syncSectionChrome();
+    return;
+  }
+  if (params && params.view === 'editor' && sectionEditPath && sectionEditPath !== path) {
+    await confirmBoundaries();
+    sectionDraft = null;
+    sectionDraftDirty = false;
+  }
+  sectionEditPath = path;
+  loadDraft(path);
+  if (!params || params.view !== 'editor') applyView('editor', false);
+  else syncSectionChrome();
+}
+
+function closeSectionEditor() {
+  sectionDrag = null;
+  if (params && params.view === 'editor') setView('list');
+}
+
+function syncSectionChrome() {
+  const editor = $('sectionEditor');
+  if (!editor) return;
+  const onEditor = !!(params && params.view === 'editor');
+  const haveSample = !!(onEditor && sectionEditPath && dataset && dataset.paths
+    && dataset.paths.includes(sectionEditPath));
+  editor.hidden = !onEditor;
+  const empty = $('seEmpty');
+  if (empty) empty.hidden = !onEditor || haveSample;
+  const wave = $('seWave');
+  const controls = editor.querySelector('.se-controls');
+  if (wave) wave.hidden = !haveSample;
+  if (controls) controls.hidden = !haveSample;
+  if (haveSample) syncSectionEditor();
+  else if (onEditor) {
+    $('seTitle').textContent = 'Editor';
+    $('seTimes').textContent = '';
+  }
+}
+
+function syncSectionEditor() {
+  if (!sectionEditPath || !$('sectionEditor') || $('sectionEditor').hidden) return;
+  const idx = dataset ? dataset.paths.indexOf(sectionEditPath) : -1;
+  if (idx < 0) return;
+  const sec = ensureSection(sectionEditPath);
+  $('seTitle').textContent = dataset.names[idx];
+  const dur = Number(dataset.features.duration[idx]) || 0;
+  const bounds = SectionEditor.sectionSeconds(sec.start, sec.end, dur);
+  const len = Math.max(0, bounds.endSec - bounds.startSec);
+  $('seTimes').textContent = dur
+    ? `${formatDur(bounds.startSec)} – ${formatDur(bounds.endSec)} · ${formatDur(len)}`
+    : '—';
+  $('seLoop').checked = !!sec.loop;
+  const rate = $('seRate');
+  if (document.activeElement !== rate) rate.value = String(Math.round(SectionEditor.clampRate(sec.rate) * 100));
+  $('seRateVal').textContent = SectionEditor.formatRate(sec.rate);
+  const trim = SectionEditor.isTrimFraction(sec.start, sec.end);
+  $('seSave').disabled = !trim;
+  $('seSaveAs').disabled = !trim;
+  syncTransportButtons();
+  drawSectionWave();
+}
+
+function drawSectionWave() {
+  const canvas = $('seWave');
+  if (!canvas || !sectionEditPath || $('sectionEditor').hidden) return;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width < 2 || rect.height < 2) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(1, Math.round(rect.width * dpr));
+  const h = Math.max(1, Math.round(rect.height * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = 'rgba(26, 20, 14, 0.9)';
+  ctx.fillRect(0, 0, w, h);
+  const idx = dataset ? dataset.paths.indexOf(sectionEditPath) : -1;
+  const sec = sectionDraft;
+  const mid = h / 2;
+  ctx.fillStyle = '#ffc107';
+  if (idx >= 0 && dataset.peaks) {
+    const off = idx * PEAK_BINS;
+    const barW = w / PEAK_BINS;
+    for (let i = 0; i < PEAK_BINS; i++) {
+      const amp = (dataset.peaks[off + i] || 0) / 255;
+      const bh = Math.max(1, amp * (h * 0.86));
+      ctx.globalAlpha = 0.45 + amp * 0.55;
+      ctx.fillRect(i * barW, mid - bh / 2, Math.max(1, barW - 0.6), bh);
+    }
+  } else {
+    ctx.fillRect(0, mid - 1, w, 2);
+  }
+  ctx.globalAlpha = 1;
+  if (sec) {
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+    ctx.fillRect(0, 0, sec.start * w, h);
+    ctx.fillRect(sec.end * w, 0, Math.max(0, 1 - sec.end) * w, h);
+    ctx.fillStyle = 'rgba(255, 193, 7, 0.16)';
+    ctx.fillRect(sec.start * w, 0, Math.max(0, sec.end - sec.start) * w, h);
+    ctx.fillStyle = '#fff6ea';
+    ctx.fillRect(Math.round(sec.start * w), 0, 2, h);
+    ctx.fillRect(Math.max(0, Math.round(sec.end * w) - 1), 0, 2, h);
+  }
+  if (idx >= 0 && idx === playingIdx && (playBuf || scrubFrac != null || playPending)) {
+    let frac = 0;
+    if (scrubFrac != null) frac = scrubFrac;
+    else if (playBuf && playBuf.duration > 0) frac = currentPlaySec() / playBuf.duration;
+    frac = Math.min(1, Math.max(0, frac));
+    ctx.fillStyle = '#fff6ea';
+    ctx.fillRect(Math.max(0, Math.round(frac * w) - 1), 0, 2, h);
+  }
+}
+
+function sectionEventFrac(e) {
+  const rect = $('seWave').getBoundingClientRect();
+  return ListControls.scrubFraction(e.clientX - rect.left, rect.width);
+}
+
+function sectionEdgeAt(e) {
+  const sec = sectionEditPath && sectionDraft;
+  const rect = $('seWave').getBoundingClientRect();
+  if (!sec || rect.width <= 0) return null;
+  const x = e.clientX - rect.left;
+  if (Math.abs(x - sec.start * rect.width) <= 8) return 'start';
+  if (Math.abs(x - sec.end * rect.width) <= 8) return 'end';
+  return null;
+}
+
+function applySectionToPlaying() {
+  const idx = dataset ? dataset.paths.indexOf(sectionEditPath) : -1;
+  if (idx < 0 || playingIdx !== idx || !playBuf || playPending) return;
+  const frac = playBuf.duration ? currentPlaySec() / playBuf.duration : 0;
+  seekPlayback(frac);
+}
+
+let sectionRateAt = 0;
+let sectionRateTimer = 0;
+
+function bindSectionEditor() {
+  const canvas = $('seWave');
+  canvas.addEventListener('pointerdown', (e) => {
+    if (!sectionEditPath || e.button !== 0) return;
+    e.preventDefault();
+    const sec = ensureSection(sectionEditPath);
+    const edge = sectionEdgeAt(e);
+    sectionDrag = {
+      mode: edge || 'range',
+      anchor: edge === 'start' ? sec.end : sec.start,
+      origin: sectionEventFrac(e),
+      moved: false,
+      x: e.clientX,
+    };
+    try { canvas.setPointerCapture(e.pointerId); } catch { /* already released */ }
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!sectionDrag || !sectionEditPath) {
+      const edge = sectionEdgeAt(e);
+      canvas.style.cursor = edge ? 'ew-resize' : 'crosshair';
+      return;
+    }
+    if (!sectionDrag.moved && Math.abs(e.clientX - sectionDrag.x) < 4) return;
+    sectionDrag.moved = true;
+    const frac = sectionEventFrac(e);
+    const sec = ensureSection(sectionEditPath);
+    const idx = dataset.paths.indexOf(sectionEditPath);
+    const min = SectionEditor.minSpanFraction(dataset.features.duration[idx]);
+    let next;
+    if (sectionDrag.mode === 'start') next = SectionEditor.sectionFromDrag(frac, sectionDrag.anchor, min);
+    else if (sectionDrag.mode === 'end') next = SectionEditor.sectionFromDrag(sectionDrag.anchor, frac, min);
+    else next = SectionEditor.sectionFromDrag(sectionDrag.origin, frac, min);
+    sec.start = next.start;
+    sec.end = next.end;
+    markDraftDirty();
+    syncSectionEditor();
+  });
+  const endDrag = () => {
+    if (!sectionDrag) return;
+    const drag = sectionDrag;
+    sectionDrag = null;
+    if (!sectionEditPath) return;
+    if (!drag.moved) {
+      const idx = dataset.paths.indexOf(sectionEditPath);
+      if (idx >= 0) startPlayback(idx, drag.origin);
+      return;
+    }
+    applySectionToPlaying();
+    syncSectionEditor();
+    if (params && params.view === 'list') renderListWindow();
+  };
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+
+  $('seClose').addEventListener('click', () => closeSectionEditor());
+  $('sePlay').addEventListener('click', () => {
+    const idx = dataset ? dataset.paths.indexOf(sectionEditPath) : -1;
+    if (idx < 0) return;
+    const sec = ensureSection(sectionEditPath);
+    startPlayback(idx, sec.start, 'section');
+  });
+  $('seLoop').addEventListener('change', () => {
+    if (!sectionEditPath) return;
+    ensureSection(sectionEditPath).loop = $('seLoop').checked;
+    markDraftDirty();
+    applySectionToPlaying();
+    if (params && params.view === 'list') renderListWindow();
+  });
+  $('seRate').addEventListener('input', () => {
+    if (!sectionEditPath) return;
+    const sec = ensureSection(sectionEditPath);
+    sec.rate = SectionEditor.clampRate(parseInt($('seRate').value, 10) / 100);
+    markDraftDirty();
+    $('seRateVal').textContent = SectionEditor.formatRate(sec.rate);
+    const now = performance.now();
+    const apply = () => {
+      sectionRateAt = performance.now();
+      applySectionToPlaying();
+      if (params && params.view === 'list') renderListWindow();
+    };
+    if (now - sectionRateAt < 40) {
+      if (!sectionRateTimer) sectionRateTimer = setTimeout(() => { sectionRateTimer = 0; apply(); }, 45);
+      return;
+    }
+    apply();
+  });
+  $('seReset').addEventListener('click', () => {
+    if (!sectionEditPath) return;
+    const sec = ensureSection(sectionEditPath);
+    sec.start = 0;
+    sec.end = 1;
+    sec.loop = false;
+    sec.rate = 1;
+    markDraftDirty();
+    auditionMode = null;
+    applySectionToPlaying();
+    syncSectionEditor();
+    if (params && params.view === 'list') renderListWindow();
+  });
+  $('sePause').addEventListener('click', () => pauseAudio());
+  $('seStop').addEventListener('click', () => stopAudio());
+  $('seMore').addEventListener('click', () => {
+    const menu = $('seMoreMenu');
+    menu.hidden = !menu.hidden;
+    $('seMore').setAttribute('aria-expanded', menu.hidden ? 'false' : 'true');
+  });
+  document.addEventListener('click', (e) => {
+    const menu = $('seMoreMenu');
+    if (!menu || menu.hidden || e.target.closest('#seMore')) return;
+    menu.hidden = true;
+    $('seMore').setAttribute('aria-expanded', 'false');
+  });
+  $('seSave').addEventListener('click', () => {
+    $('seMoreMenu').hidden = true;
+    saveOpenSection('replace');
+  });
+  $('seSaveAs').addEventListener('click', () => saveOpenSection('copy'));
+}
+
+async function saveOpenSection(mode) {
+  if (!dataset || !sectionEditPath || sectionSaving) return;
+  const path = sectionEditPath;
+  const idx = dataset.paths.indexOf(path);
+  if (idx < 0) return;
+  const sec = ensureSection(path);
+  if (!SectionEditor.isTrimFraction(sec.start, sec.end)) {
+    showNotice({ msg: 'Drag a shorter section before saving the cut.' });
+    return;
+  }
+  const name = dataset.names[idx];
+  let fileName = '';
+  if (mode === 'copy') {
+    const suggested = SectionEditor.cutFileName(name, dataset.names);
+    const chosen = await askName({
+      title: 'Save section as a new sample',
+      initial: suggested,
+      confirmLabel: 'Save',
+    });
+    if (chosen == null) return;
+    fileName = chosen.trim() || suggested;
+  } else {
+    const ok = await askName({
+      title: `Overwrite "${name}" with this section?`,
+      confirmLabel: 'Replace',
+      hideInput: true,
+    });
+    if (ok == null) return;
+  }
+  const previous = { start: sec.start, end: sec.end, loop: sec.loop, rate: sec.rate };
+  sectionSaving = true;
+  try {
+    const buf = await loadAudioBuffer(idx);
+    if (!SectionEditor.isTrim(sec.start, sec.end, buf.length)) {
+      showNotice({ msg: 'Drag a shorter section before saving the cut.' });
+      return;
+    }
+    const range = SectionEditor.frameRange(sec.start, sec.end, buf.length);
+    const channels = [];
+    for (let c = 0; c < buf.numberOfChannels; c++) {
+      channels.push(buf.getChannelData(c).slice(range.startFrame, range.endFrame));
+    }
+    if (playingIdx === idx) stopAudio();
+    const result = await api.saveSection({
+      path,
+      mode,
+      fileName,
+      sampleRate: buf.sampleRate,
+      channels,
+    });
+    // A copy stays beside the original. A replace only moves the editor when the
+    // file itself had to change extension (an mp3 cannot keep a wav payload).
+    if (mode === 'replace') {
+      const dest = (result && result.path) || path;
+      sectionByPath.delete(path);
+      if (dest !== path) sectionByPath.delete(dest);
+      sectionEditPath = dest;
+      sectionDraft = { start: 0.25, end: 0.75, loop: true, rate: 1 };
+      sectionDraftDirty = false;
+    }
+    const label = (result && result.name) || name;
+    const extra = result && result.warning ? ` Analysis warning: ${result.warning}` : '';
+    showNotice({
+      msg: mode === 'copy'
+        ? `Saved "${label}". The original file is unchanged.${extra}`
+        : `Replaced "${label}" with the cut.${extra}`,
+    });
+    syncSectionChrome();
+    if (params && params.view === 'list') renderListWindow();
+  } catch (e) {
+    sec.start = previous.start;
+    sec.end = previous.end;
+    sec.loop = previous.loop;
+    sec.rate = previous.rate;
+    showNotice({ msg: `Couldn't save the section: ${e.message}` });
+    syncSectionChrome();
+  } finally {
+    sectionSaving = false;
+  }
+}
 
 function playPlaylist(pl) {
   if (!dataset || !pl.paths.length) return;

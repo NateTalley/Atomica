@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:" />
-  <title>Sample Man</title>
+  <title>Atomica</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -17,6 +17,11 @@
           <button type="button" id="rescanBtn" title="Rescan folders for new or changed samples">Rescan</button>
           <div class="menu-sep"></div>
           <ul id="folderList"></ul>
+          <div id="excludedWrap" hidden>
+            <div class="menu-sep"></div>
+            <div class="hint">Excluded from library</div>
+            <ul id="excludedList"></ul>
+          </div>
           <div class="menu-sep"></div>
           <label class="check">
             <input type="checkbox" id="useEmb" />
@@ -26,25 +31,66 @@
         </div>
       </div>
     </div>
-    <span id="tbTitle">Sample Man</span>
+    <span id="tbTitle">Atomica</span>
   </div>
 
   <div id="sidebar">
     <div id="brand">
-      <img id="brandLogo" src="header-logo.png" alt="SAMPLE MAN — what music's made of" draggable="false" />
+      <img id="brandLogo" src="header-logo.png" alt="ATOMICA — what music's made of" draggable="false" />
     </div>
 
-    <div id="sideTabs" class="tabs">
-      <button id="sideTabMap" class="tab active" type="button">Mapping</button>
-      <button id="sideTabType" class="tab" type="button">Type</button>
-      <button id="sideTabPl" class="tab" type="button">Playlists</button>
+    <div id="libraryFilters">
+      <input type="text" id="search" placeholder="Search name, folder, tag, lyrics…" />
+      <div class="max-dur">
+        <label class="check">
+          <input type="checkbox" id="maxDurOn" checked />
+          <span>Max length</span>
+        </label>
+        <input type="number" id="maxDur" min="1" max="3600" step="1" value="59" />
+        <span class="max-dur-unit">s</span>
+      </div>
     </div>
 
-    <div id="panelMap" class="side-panel">
+    <div id="explorerScroll">
+      <div id="folderTree"></div>
+    </div>
+
+    <section id="playlistSection">
+      <h2>Playlists</h2>
+      <button id="newPlaylist" class="primary wide">+ New playlist</button>
+      <div id="playlistEmptyHint" class="hint">No playlists yet. Create one, or add samples from the map.</div>
+      <ul id="playlistList"></ul>
+      <div id="playlistDetail" hidden></div>
+    </section>
+
+    <div id="progressWrap" hidden>
+      <img id="progressLogo" src="logo-spin.gif" alt="" draggable="false" />
+      <div id="progressTrack"><div id="progressBar"></div></div>
+      <div id="progressText"></div>
+    </div>
+
+    <div id="nowPlaying">
+      <canvas id="npWave" width="640" height="144"></canvas>
+      <div id="npName">Nothing selected</div>
+      <div id="npTransport">
+        <button id="npPlay" type="button" disabled aria-label="Play">▶</button>
+        <button id="npPause" type="button" disabled aria-label="Pause">❚❚</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="mapWrap">
+    <div id="viewBar">
+      <button id="viewList" class="tab active" type="button">List</button>
+      <button id="viewEditor" class="tab" type="button">Editor</button>
+      <span class="view-spacer"></span>
+      <button id="settingsBtn" type="button" title="Map and display settings" aria-haspopup="true" aria-expanded="false">⚙</button>
+    </div>
+    <div id="settingsPop" hidden>
       <section>
         <div class="tabs">
-          <button id="tabSim" class="tab active">Similarity</button>
-          <button id="tabAxes" class="tab">Axes</button>
+          <button id="tabSim" class="tab active" type="button">Similarity</button>
+          <button id="tabAxes" class="tab" type="button">Axes</button>
         </div>
 
         <div id="simPanel">
@@ -62,7 +108,7 @@
           </label>
           <h3>Feature weights</h3>
           <div id="weights"></div>
-          <button id="applyMap" class="primary wide">Recompute map</button>
+          <button id="applyMap" class="primary wide" type="button">Recompute map</button>
         </div>
 
         <div id="axesPanel" hidden>
@@ -83,59 +129,42 @@
             <option value="brightness">Brightness</option>
           </select>
         </label>
-        <input type="text" id="search" placeholder="Search name, folder, tag…" />
         <label class="field slider">Volume <span id="volumeVal"></span>
           <input type="range" id="volume" min="0" max="100" step="1" />
         </label>
       </section>
     </div>
-
-    <div id="panelType" class="side-panel" hidden>
-      <section>
-        <div id="tagFilters">
-          <h3>One-shot / Loop</h3>
-          <div id="filterKind" class="tag-row" hidden></div>
-          <h3>Instrument</h3>
-          <div id="filterInstr" class="tag-row" hidden></div>
-          <h3>Genre</h3>
-          <div id="filterGenre" class="tag-row" hidden></div>
-          <button id="clearFilters" hidden>Clear tag filters</button>
-        </div>
-      </section>
+    <button id="exploreBanner" type="button">Click here to explore your sound</button>
+    <div id="tagBand">
+      <button id="kindOneshot" class="kind-pill" type="button" data-kind="oneshot">1-shot</button>
+      <div class="tag-col">
+        <h3>Instrument</h3>
+        <div id="filterInstr" class="tag-row" hidden></div>
+      </div>
+      <button id="kindLoop" class="kind-pill" type="button" data-kind="loop">Loops</button>
+      <div class="tag-col">
+        <h3>Genre</h3>
+        <div id="filterGenre" class="tag-row" hidden></div>
+      </div>
+      <div class="tag-nudge">
+        <button id="tagScrollUp" type="button" aria-label="Scroll tags up">▴</button>
+        <button id="tagScrollDown" type="button" aria-label="Scroll tags down">▾</button>
+        <button id="clearFilters" type="button" hidden>Clear</button>
+      </div>
     </div>
-
-    <div id="panelPl" class="side-panel" hidden>
-      <section id="playlistSection">
-        <button id="newPlaylist" class="primary wide">+ New playlist</button>
-        <div id="playlistEmptyHint" class="hint">No playlists yet. Create one, or add samples from the map.</div>
-        <ul id="playlistList"></ul>
-        <div id="playlistDetail" hidden></div>
-      </section>
-    </div>
-
-    <div id="progressWrap" hidden>
-      <img id="progressLogo" src="logo-spin.gif" alt="" draggable="false" />
-      <div id="progressTrack"><div id="progressBar"></div></div>
-      <div id="progressText"></div>
-    </div>
-  </div>
-
-  <div id="mapWrap">
-    <div id="viewBar">
-      <button id="viewMap" class="tab active">Map</button>
-      <button id="viewList" class="tab">List</button>
-      <button id="viewShuffle" class="tab" type="button" title="Shuffle order (click a column header to re-sort)" hidden>⚄</button>
-    </div>
-    <canvas id="map"></canvas>
-    <div id="listWrap" hidden>
+    <div id="stage">
+    <canvas id="map" hidden></canvas>
+    <div id="listWrap">
       <div id="listHead">
+        <input type="checkbox" id="listSelectAll" class="list-head-check" title="Select all shown samples" />
         <span data-sort="waveform">Waveform</span>
+        <span class="no-sort" title="Per-sample volume">Vol</span>
         <span data-sort="duration">Length</span>
         <span data-sort="name" class="sort-active">Name</span>
         <span data-sort="kind">Type</span>
         <span data-sort="bpm">BPM</span>
         <span data-sort="tags">Tags</span>
-        <span class="no-sort"></span>
+        <button id="viewShuffle" type="button" class="list-shuffle" title="Shuffle order (click a column header to re-sort)">⚄</button>
       </div>
       <div id="listScroll">
         <div id="listSpacer"></div>
@@ -149,6 +178,37 @@
     </div>
     <div id="notice" hidden></div>
     <div id="ctxMenu" hidden></div>
+    <div id="sectionEditor" hidden>
+      <div class="se-head">
+        <span id="seTitle"></span>
+        <span id="seTimes"></span>
+        <button id="seClose" type="button" title="Back to the list">✕</button>
+      </div>
+      <p id="seEmpty" hidden>Check a sample in the list, or click ✂ on a row.</p>
+      <canvas id="seWave" draggable="false"></canvas>
+      <div class="se-controls">
+        <button id="sePlay" type="button">Play section</button>
+        <button id="sePause" type="button">Pause</button>
+        <button id="seStop" type="button">Stop</button>
+        <label class="se-loop" title="Loop just the selected section">
+          <input type="checkbox" id="seLoop" />
+          <span>Loop section</span>
+        </label>
+        <label class="se-speed" title="Sample-wide playback speed. The audition uses one rate, so pitch changes with it. Saving the cut keeps the original speed.">
+          Speed <span id="seRateVal">100%</span>
+          <input type="range" id="seRate" min="25" max="200" step="1" value="100" />
+        </label>
+        <button id="seReset" type="button" title="Play the whole sample at full speed">Reset</button>
+        <button id="seSaveAs" type="button" class="primary" title="Write the section to a new file and keep the original">Save as new</button>
+        <div class="se-more">
+          <button id="seMore" type="button" title="More actions" aria-haspopup="true" aria-expanded="false">⋮</button>
+          <div id="seMoreMenu" hidden>
+            <button id="seSave" type="button" title="Overwrite this file with the selected section">Replace original…</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    </div>
   </div>
 
   <div id="nameDialog" hidden>
@@ -167,6 +227,8 @@
     <span id="statusRight">click&nbsp;=&nbsp;play / stop&nbsp;&nbsp;·&nbsp;&nbsp;drag star&nbsp;=&nbsp;drop into DAW&nbsp;&nbsp;·&nbsp;&nbsp;right-click&nbsp;=&nbsp;show in Explorer&nbsp;&nbsp;·&nbsp;&nbsp;wheel&nbsp;=&nbsp;zoom</span>
   </div>
 
+  <script src="list-controls.js"></script>
+  <script src="section-editor.js"></script>
   <script src="starmap.js"></script>
   <script src="app.js"></script>
 </body>
