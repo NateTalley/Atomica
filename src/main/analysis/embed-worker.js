@@ -1,28 +1,17 @@
-// Worker thread: CLAP audio + text embeddings via transformers.js (ONNX runtime).
-// The model (~90 MB, quantized) is downloaded once and cached in userData/models.
-// Audio and text share this worker: onnxruntime-node fatals if loaded in two threads.
+// Worker thread: CLAP audio + text embeddings via transformers.js (ONNX runtime),
+// plus the trained classifier heads that read those embeddings.
+// The audio model ships with the app (models/audio/); plain CLAP, which still reads the text
+// prompts, is downloaded once and cached in userData/models.
+// Audio, text and heads share this worker: onnxruntime-node fatals if loaded in two threads.
 import { parentPort, workerData } from 'node:worker_threads';
+import { MODEL_ID, embedAudio, l2NormalizeRows, loadAudioModel, loadHeads, runHeads, setupEnv } from './clap.js';
 
-const MODEL_ID = 'Xenova/clap-htsat-unfused';
 let audioPromise = null;
 let textPromise = null;
+let headsPromise = null;
 
-async function ensureAudioModel() {
-  if (!audioPromise) {
-    audioPromise = (async () => {
-      const { AutoProcessor, ClapAudioModelWithProjection, cat, env } = await import('@huggingface/transformers');
-      env.cacheDir = workerData.cacheDir;
-      env.allowLocalModels = false;
-      const processor = await AutoProcessor.from_pretrained(MODEL_ID);
-      let model;
-      try {
-        model = await ClapAudioModelWithProjection.from_pretrained(MODEL_ID, { dtype: 'q8' });
-      } catch {
-        model = await ClapAudioModelWithProjection.from_pretrained(MODEL_ID);
-      }
-      return { processor, model, cat };
-    })();
-  }
+function ensureAudioModel() {
+  if (!audioPromise) audioPromise = loadAudioModel(workerData.cacheDir, workerData.modelsRoot, workerData.audioDir);
   return audioPromise;
 }
 
@@ -30,8 +19,7 @@ async function ensureTextModel() {
   if (!textPromise) {
     textPromise = (async () => {
       const { AutoTokenizer, ClapTextModelWithProjection, env } = await import('@huggingface/transformers');
-      env.cacheDir = workerData.cacheDir;
-      env.allowLocalModels = false;
+      setupEnv(env, workerData.cacheDir, workerData.modelsRoot);
       const tokenizer = await AutoTokenizer.from_pretrained(MODEL_ID);
       let model;
       try {
@@ -45,14 +33,16 @@ async function ensureTextModel() {
   return textPromise;
 }
 
-function l2NormalizeRows(data, n, dim) {
-  for (let i = 0; i < n; i++) {
-    const off = i * dim;
-    let norm = 0;
-    for (let k = 0; k < dim; k++) norm += data[off + k] * data[off + k];
-    norm = Math.sqrt(norm) || 1;
-    for (let k = 0; k < dim; k++) data[off + k] /= norm;
+// Heads were trained on q8 embeddings; with the fp32 fallback their scores mean nothing.
+function ensureHeads() {
+  if (!headsPromise) {
+    headsPromise = (async () => {
+      const m = await ensureAudioModel();
+      if (m.dtype !== 'q8' || !workerData.headsDir) return null;
+      return loadHeads(workerData.headsDir);
+    })();
   }
+  return headsPromise;
 }
 
 parentPort.on('message', async (msg) => {
@@ -73,6 +63,22 @@ parentPort.on('message', async (msg) => {
     return;
   }
 
+  if (msg.type === 'run-heads') {
+    try {
+      const loaded = await ensureHeads();
+      if (!loaded) {
+        parentPort.postMessage({ type: 'heads-unavailable' });
+        return;
+      }
+      const scores = await runHeads(loaded, msg.embs);
+      const labels = Object.fromEntries(Object.entries(loaded.heads).map(([t, h]) => [t, { labels: h.labels, thresholds: h.thresholds }]));
+      parentPort.postMessage({ type: 'heads-scored', paths: msg.paths, scores, heads: labels, version: loaded.manifest.version });
+    } catch (err) {
+      parentPort.postMessage({ type: 'heads-error', error: String((err && err.message) || err) });
+    }
+    return;
+  }
+
   if (msg.type !== 'embed-batch') return;
   const paths = msg.items.map((it) => it.path);
   let m;
@@ -84,30 +90,8 @@ parentPort.on('message', async (msg) => {
     return;
   }
   try {
-    // The feature extractor only takes one clip at a time, so extract each and
-    // concatenate along the batch axis before a single forward pass.
-    const each = [];
-    for (const it of msg.items) each.push(await m.processor(it.audio));
-    const keys = Object.keys(each[0]);
-    const inputs = {};
-    for (const k of keys) {
-      inputs[k] = each.length === 1 ? each[0][k] : m.cat(each.map((e) => e[k]), 0);
-    }
-    const out = await m.model(inputs);
-    const data = out.audio_embeds.data;
-    const dim = data.length / msg.items.length;
-    const embs = [];
-    const transfers = [];
-    for (let i = 0; i < msg.items.length; i++) {
-      const emb = Float32Array.from(data.subarray(i * dim, (i + 1) * dim));
-      let norm = 0;
-      for (let k = 0; k < emb.length; k++) norm += emb[k] * emb[k];
-      norm = Math.sqrt(norm) || 1;
-      for (let k = 0; k < emb.length; k++) emb[k] /= norm;
-      embs.push(emb);
-      transfers.push(emb.buffer);
-    }
-    parentPort.postMessage({ type: 'embedded', paths, embs }, transfers);
+    const embs = await embedAudio(m, msg.items.map((it) => it.audio));
+    parentPort.postMessage({ type: 'embedded', paths, embs }, embs.map((e) => e.buffer));
   } catch (err) {
     parentPort.postMessage({ type: 'embed-error', paths, error: String((err && err.message) || err) });
   }

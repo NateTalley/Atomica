@@ -15,7 +15,7 @@ parentPort.on('message', async (msg) => {
   if (msg.type === 'rhythm') {
     try {
       const r = await rhythmFromFile(msg.path);
-      parentPort.postMessage({ type: 'rhythm-result', path: msg.path, kind: r.kind, bpm: r.bpm });
+      parentPort.postMessage({ type: 'rhythm-result', path: msg.path, kind: r.kind, bpm: r.bpm, kindHint: r.kindHint, bpmAny: r.bpmAny });
     } catch (err) {
       parentPort.postMessage({ type: 'rhythm-result', path: msg.path, error: String((err && err.message) || err) });
     }

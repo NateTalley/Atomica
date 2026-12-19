@@ -637,10 +637,15 @@ export function detectRhythm(data, sr, fullDuration, filePath, frameRms, hop) {
   else if (sustain >= 0.55 && activeFrac >= 0.72 && fullDuration >= 1.15) kind = 'loop';
   else kind = 'oneshot';
 
+  // kindHint: what the file name alone says. bpmAny: the tempo estimate even when the DSP
+  // calls it a one-shot, for when the trained kind head disagrees.
+  const kindHint = hints.isOneshotName && !hints.isLoopName && !hints.namedBpm ? 'oneshot'
+    : hints.isLoopName || hints.namedBpm ? 'loop' : null;
+  const bpmAny = bpm ? Math.round(bpm) : null;
   if (kind !== 'loop') bpm = null;
   else if (bpm) bpm = Math.round(bpm);
 
-  return { kind, bpm };
+  return { kind, bpm, kindHint, bpmAny };
 }
 
 export async function rhythmFromFile(filePath) {
@@ -772,6 +777,8 @@ export async function analyzeFile(filePath, wantAudio48) {
   const rhythm = detectRhythm(data, sr, fullDuration, filePath, frameRms, hop);
   features.kind = rhythm.kind;
   features.bpm = rhythm.bpm;
+  features.kindHint = rhythm.kindHint;
+  features.bpmAny = rhythm.bpmAny;
   const mfcc = Array.from(mfccSum, (v) => (specFrames ? v / specFrames : 0));
 
   let audio48 = null;

@@ -5,6 +5,7 @@ import os from 'node:os';
 import zlib from 'node:zlib';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
+import { pickAudioModel } from './analysis/clap.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SMOKE = process.argv.includes('--smoke');
@@ -16,21 +17,26 @@ const TITLEBAR_H = 32; // must match #titlebar height in style.css
 const INSTRUMENTS = [
   { label: 'Kick', prompt: 'the sound of a kick drum' },
   { label: 'Snare', prompt: 'the sound of a snare drum' },
+  { label: 'Rim', prompt: 'the sound of a rimshot' },
   { label: 'Clap', prompt: 'the sound of a clap or handclap' },
   { label: 'Hi-hat', prompt: 'the sound of a hi-hat cymbal' },
+  { label: 'Open hat', prompt: 'the sound of an open hi-hat' },
   { label: 'Cymbal', prompt: 'the sound of a crash or ride cymbal' },
   { label: 'Tom', prompt: 'the sound of a tom drum' },
   { label: 'Perc', prompt: 'the sound of percussion' },
+  { label: '808', prompt: 'the sound of an 808 bass' },
   { label: 'Bass', prompt: 'the sound of a bass' },
   { label: 'Synth', prompt: 'the sound of a synthesizer' },
   { label: 'Pad', prompt: 'the sound of a synth pad' },
   { label: 'Lead', prompt: 'the sound of a synth lead' },
+  { label: 'Pluck', prompt: 'the sound of a synth pluck' },
   { label: 'Vocal', prompt: 'the sound of a vocal sample' },
   { label: 'FX', prompt: 'the sound of a sound effect or riser' },
   { label: 'Guitar', prompt: 'the sound of a guitar' },
   { label: 'Keys', prompt: 'the sound of a piano or keyboard' },
   { label: 'Strings', prompt: 'the sound of strings' },
   { label: 'Brass', prompt: 'the sound of brass instruments' },
+  { label: 'Woodwind', prompt: 'the sound of a flute or saxophone' },
   { label: 'Atmosphere', prompt: 'the sound of an atmosphere or texture' },
 ];
 const GENRES = [
@@ -55,14 +61,36 @@ const GENRES = [
 ];
 const ALL_TAG_PROMPTS = [...INSTRUMENTS, ...GENRES].map((c) => c.prompt);
 
+// Trained classifier heads (training/ -> models/heads/<version>/), run on the CLAP embedding.
+// A confident head beats both zero-shot and file-name guesses; otherwise those still apply.
+// Which heads to use comes with the audio model (AUDIO_MODELS in analysis/clap.js).
+const modelsRoot = () => path.join(app.getAppPath(), 'models');
+// SAMPLEMAN_AUDIO_MODEL=clap goes back to plain CLAP and its heads.
+let audioModel = null; // chosen at startup, before the cache is read
+const HEAD_INSTRUMENT_LABELS = {
+  kick: 'Kick', snare: 'Snare', clap: 'Clap', rim: 'Rim', hat_closed: 'Hi-hat', hat_open: 'Open hat',
+  cymbal: 'Cymbal', tom: 'Tom', perc: 'Perc', '808': '808', bass: 'Bass', lead: 'Lead', pad: 'Pad',
+  pluck: 'Pluck', keys: 'Keys', piano: 'Keys', guitar: 'Guitar', strings: 'Strings', brass: 'Brass',
+  woodwind: 'Woodwind', vocal: 'Vocal', fx: 'FX',
+};
+// The genre head names broad music families. More specific producer genres (Trap, House...)
+// still come from file names and zero-shot; a confident family beats zero-shot for loops.
+const HEAD_GENRE_LABELS = {
+  hip_hop: 'Hip-hop', electronic: 'Electronic', funk_soul: 'Funk & Soul', jazz: 'Jazz', blues: 'Blues',
+  rock: 'Rock', pop: 'Pop', folk_country: 'Folk & Country', latin: 'Latin',
+};
+
 const INSTRUMENT_HINTS = [
   { label: 'Kick', re: /\bkicks?\b|\bbd\b|bassdrum|bass drum/i },
+  { label: 'Rim', re: /\brim\s*(shot)?s?\b|\brimshots?\b/i },
   { label: 'Snare', re: /\bsnares?\b|\bsd\b/i },
   { label: 'Clap', re: /\bclaps?\b/i },
+  { label: 'Open hat', re: /\bopen\s*(hi[\s-]*)?hats?\b|\bohh\b/i },
   { label: 'Hi-hat', re: /\bhi[\s-]*hats?\b|\bhats?\b|\bhh\b/i },
   { label: 'Cymbal', re: /\bcymbals?\b|\bcrash\b|\bride\b/i },
   { label: 'Tom', re: /\btoms?\b/i },
   { label: 'Perc', re: /\bperc(ussion)?\b|\bshaker\b|\bconga\b|\bbongo\b/i },
+  { label: '808', re: /\b808\b/i },
   { label: 'Bass', re: /\bbass(es)?\b|\bsub\b/i },
   { label: 'Synth', re: /\bsynths?\b/i },
   { label: 'Pad', re: /\bpads?\b/i },
@@ -162,10 +190,28 @@ async function loadCache() {
   try {
     const c = JSON.parse(stripBom(await fs.readFile(cacheFile(), 'utf8')));
     if ((c.version !== 1 && c.version !== 2) || !Array.isArray(c.entries)) return;
+    // Embeddings from another audio model can't be mixed with ours: drop them and let the
+    // startup scan redo those files. Keep the old cache so switching back is quick.
+    const from = c.audioModel || 'clap'; // caches written before the tuned model have no tag
+    const keepEmb = from === audioModel.id;
+    if (!keepEmb && c.entries.some((e) => e.emb)) {
+      await fs.copyFile(cacheFile(), path.join(userDir(), `cache.${from}.json`));
+      console.log(`audio model changed: ${from} -> ${audioModel.id}`);
+    }
+    // Switching back: reuse this model's own embeddings for files that haven't changed since.
+    const earlier = new Map();
+    if (!keepEmb) {
+      try {
+        const old = JSON.parse(await fs.readFile(path.join(userDir(), `cache.${audioModel.id}.json`), 'utf8'));
+        for (const e of old.entries) if (e.emb) earlier.set(e.p, e);
+      } catch { /* this model hasn't analyzed the library before */ }
+    }
     for (const e of c.entries) {
       let emb = null;
-      if (e.emb) {
-        const raw = Buffer.from(e.emb, 'base64');
+      const was = earlier.get(e.p);
+      const saved = keepEmb ? e.emb : was && was.mt === e.mt && was.sz === e.sz ? was.emb : null;
+      if (saved) {
+        const raw = Buffer.from(saved, 'base64');
         emb = new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
       }
       let peaks = null;
@@ -195,7 +241,7 @@ async function saveCache() {
         override: e.override || null,
       });
     }
-    await fs.writeFile(cacheFile(), JSON.stringify({ version: CACHE_VERSION, entries }));
+    await fs.writeFile(cacheFile(), JSON.stringify({ version: CACHE_VERSION, audioModel: audioModel.id, entries }));
   } catch (e) { console.error('saveCache:', e); }
 }
 
@@ -243,7 +289,10 @@ const embedJobs = [];
 function ensureEmbedWorker() {
   if (!embedder.worker) {
     embedder.worker = new Worker(new URL('./analysis/embed-worker.js', import.meta.url), {
-      workerData: { cacheDir: modelsDir() },
+      workerData: {
+        cacheDir: modelsDir(), modelsRoot: modelsRoot(), audioDir: audioModel.dir,
+        headsDir: path.join(modelsRoot(), 'heads', audioModel.heads),
+      },
     });
     embedder.worker.on('message', (msg) => {
       embedder.busy = false;
@@ -314,6 +363,62 @@ async function ensureTextEmbeds() {
   return textEmbedInflight;
 }
 
+// { task: { labels, thresholds } } once the worker has scored anything; scores live on
+// each entry as e.hs, valid while e.hsEmb is still the embedding they were computed from.
+let headsMeta = null;
+let headsUnavailable = false;
+
+function ensureHeadScores() {
+  if (headsUnavailable) return Promise.resolve();
+  const todo = [...library.values()].filter((e) => e.emb && e.hsEmb !== e.emb);
+  const jobs = [];
+  for (let i = 0; i < todo.length; i += 512) {
+    const batch = todo.slice(i, i + 512);
+    const sent = batch.map((e) => e.emb);
+    jobs.push(new Promise((resolve) => {
+      enqueueEmbedJob({ type: 'run-heads', paths: batch.map((e) => e.p), embs: sent }, [], (msg) => {
+        if (msg.type === 'heads-scored') {
+          headsMeta = msg.heads;
+          batch.forEach((e, k) => {
+            e.hs = Object.fromEntries(Object.entries(msg.scores).map(([t, s]) => [t, s[k]]));
+            e.hsEmb = sent[k];
+          });
+        } else if (msg.type === 'heads-unavailable') {
+          headsUnavailable = true;
+        } else {
+          console.warn('classifier heads failed:', msg.error);
+        }
+        resolve();
+      });
+    }));
+  }
+  return Promise.all(jobs);
+}
+
+// One-shot vs loop: a manual override, then the file name, then the kind head, then the DSP guess.
+// The head is far better than the DSP on unnamed files (97.8% vs 78.4% in grouped CV).
+function sampleKind(e) {
+  if (e.override && e.override.kind) return e.override.kind;
+  if (e.f && e.f.kindHint) return e.f.kindHint;
+  const meta = headsMeta && headsMeta.kind;
+  const s = e.hs && e.hsEmb === e.emb ? e.hs.kind : null;
+  if (meta && s) return meta.labels[s[1] > s[0] ? 1 : 0];
+  return (e.f && e.f.kind) || null;
+}
+
+// Highest-scoring label of a head among those over their tuned threshold, mapped through
+// `names`, or null.
+function headLabel(e, task, names) {
+  const meta = headsMeta && headsMeta[task];
+  const s = e.hs && e.hsEmb === e.emb ? e.hs[task] : null;
+  if (!meta || !s) return null;
+  let best = -1;
+  for (let j = 0; j < meta.labels.length; j++) {
+    if (s[j] >= meta.thresholds[j] && (best < 0 || s[j] > s[best])) best = j;
+  }
+  return best < 0 ? null : names[meta.labels[best]] || null;
+}
+
 function pathHints(filePath) {
   const blob = `${path.basename(path.dirname(filePath))} ${path.basename(filePath, path.extname(filePath))}`;
   const spaced = blob.replace(/[._-]+/g, ' ');
@@ -348,6 +453,9 @@ function classifyTags(e) {
     if (gen.idx >= 0 && gen.conf >= 0.10 && gen.gap >= 0.008) genre = GENRES[gen.idx].label;
     else if (!genre && gen.idx >= 0 && gen.conf >= 0.08) genre = GENRES[gen.idx].label;
   }
+  instrument = headLabel(e, 'instrument', HEAD_INSTRUMENT_LABELS) || instrument;
+  // trained on loops and full tracks only; a one-shot's genre stays a zero-shot guess
+  if (sampleKind(e) === 'loop') genre = headLabel(e, 'genre', HEAD_GENRE_LABELS) || genre;
   if (hints.genre) genre = hints.genre;
   return {
     instrument: instrument || (e.emb && textEmbeds ? 'Uncategorized' : '—'),
@@ -390,12 +498,14 @@ async function rescan() {
     const needPeaks = [...library.values()].filter((e) => !e.peaks);
     if (needPeaks.length) await fillPeaks(needPeaks);
 
-    const needRhythm = [...library.values()].filter((e) => e.f && e.f.kind == null);
+    // bpmAny === undefined: cached before the kind head existed
+    const needRhythm = [...library.values()].filter((e) => e.f && (e.f.kind == null || e.f.bpmAny === undefined));
     if (needRhythm.length) await fillRhythm(needRhythm);
 
     if (hasAnyEmb()) {
       progress('classify', 0, 0, 'Categorizing samples…', true);
       await ensureTextEmbeds();
+      await ensureHeadScores();
     }
 
     await saveCache();
@@ -486,6 +596,8 @@ function fillRhythm(entries) {
           if (e && e.f) {
             e.f.kind = msg.kind || 'oneshot';
             e.f.bpm = msg.bpm ?? null;
+            e.f.kindHint = msg.kindHint ?? null;
+            e.f.bpmAny = msg.bpmAny ?? null;
           }
         }
         progress('rhythm', done, total, `Detecting loops ${done}/${total}`);
@@ -635,9 +747,9 @@ function buildDataset() {
     const tags = applyOverride(e, classifyTags(e));
     ds.categories[i] = tags.instrument;
     ds.genres[i] = tags.genre;
-    const kind = (e.override && e.override.kind) || (e.f && e.f.kind) || null;
+    const kind = sampleKind(e);
     ds.kinds[i] = kind;
-    ds.bpms[i] = kind === 'loop' ? (e.f && e.f.bpm != null ? e.f.bpm : null) : null;
+    ds.bpms[i] = kind === 'loop' && e.f ? (e.f.bpm ?? e.f.bpmAny ?? null) : null;
     for (const k of SCALARS) ds.features[k][i] = e.f[k] ?? null;
   }
   return ds;
@@ -911,8 +1023,8 @@ function registerIpc() {
 
   ipcMain.handle('request-dataset', () => {
     const ds = buildDataset();
-    if (hasAnyEmb() && !textEmbeds) {
-      ensureTextEmbeds().then(() => sendDataset());
+    if (hasAnyEmb() && (!textEmbeds || (!headsMeta && !headsUnavailable))) {
+      Promise.all([ensureTextEmbeds(), ensureHeadScores()]).then(() => sendDataset());
     }
     return ds;
   });
@@ -920,7 +1032,7 @@ function registerIpc() {
   // ---- manual tag corrections ----
   ipcMain.handle('tags:vocab', () => ({
     instruments: INSTRUMENTS.map((x) => x.label),
-    genres: GENRES.map((x) => x.label),
+    genres: [...new Set([...GENRES.map((x) => x.label), ...Object.values(HEAD_GENRE_LABELS)])],
     kinds: ['oneshot', 'loop'],
   }));
 
@@ -981,6 +1093,7 @@ async function createWindow() {
 }
 
 app.whenReady().then(async () => {
+  audioModel = pickAudioModel(modelsRoot(), process.env.SAMPLEMAN_AUDIO_MODEL);
   await loadSettings();
   if (ensureFavoritesPlaylist()) await saveSettings();
   await loadCache();
