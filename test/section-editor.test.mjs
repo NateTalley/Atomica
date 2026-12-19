@@ -54,6 +54,41 @@ test('playback rate is clamped to the sample-wide audition range', () => {
   assert.equal(S.formatRate(1), '100%');
 });
 
+test('quant pair trims the tail onto the nearest power-of-two ratio', () => {
+  const exact = S.quantPair(2, 4);
+  assert.equal(exact.ok, true);
+  assert.equal(exact.ratio, 2);
+  assert.equal(exact.keepA, 2);
+  assert.equal(exact.keepB, 4);
+
+  const longTail = S.quantPair(2, 4.08);
+  assert.equal(longTail.ok, true);
+  assert.equal(longTail.ratio, 2);
+  assert.equal(longTail.keepA, 2);
+  assert.ok(Math.abs(longTail.keepB - 4) < 1e-12);
+
+  const shortOf = S.quantPair(2, 3.9);
+  assert.equal(shortOf.ratio, 2);
+  assert.ok(Math.abs(shortOf.keepB - 3.9) < 1e-12);
+  assert.ok(Math.abs(shortOf.keepA - 1.95) < 1e-12);
+
+  const swapped = S.quantPair(8.2, 1);
+  assert.equal(swapped.ratio, 8);
+  assert.equal(swapped.keepB, 1);
+  assert.ok(Math.abs(swapped.keepA - 8) < 1e-12);
+
+  const same = S.quantPair(1.04, 1);
+  assert.equal(same.ratio, 1);
+  assert.equal(same.keepB, 1);
+  assert.ok(Math.abs(same.keepA - 1) < 1e-12);
+
+  const off = S.quantPair(1, 3);
+  assert.equal(off.ok, false);
+  assert.equal(S.quantPair(0, 2), null);
+  assert.equal(S.quantFileName('loop.wav', 4, []), 'loop (4-1).wav');
+  assert.equal(S.quantFileName('loop.mp3', 2, ['loop (2-1).wav']), 'loop (2-1) 2.wav');
+});
+
 test('cut names keep the original and stay wav files in the same folder', () => {
   assert.equal(S.cutFileName('kick.wav', []), 'kick (cut).wav');
   assert.equal(S.cutFileName('kick.wav', ['kick (cut).wav']), 'kick (cut) 2.wav');

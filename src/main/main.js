@@ -913,7 +913,8 @@ function registerIpc() {
 
   ipcMain.on('start-drag', (e, p) => {
     if (!library.has(p)) return;
-    e.sender.startDrag({ file: p, icon: dragIcon });
+    const file = path.resolve(p);
+    e.sender.startDrag({ file, icon: dragIcon });
   });
 
   ipcMain.on('reveal', (_e, p) => {

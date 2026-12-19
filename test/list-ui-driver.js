@@ -36,8 +36,12 @@
   if (rows.some((r) => !r)) throw new Error('missing row');
   for (const row of rows) {
     if (!row.querySelector('.list-check')) throw new Error('missing checkbox');
-    if (!row.querySelector('.list-vol')) throw new Error('missing volume slider');
+    if (row.querySelector('.list-vol')) throw new Error('volume slider is outside the editor');
     if (!row.querySelector('canvas')) throw new Error('missing waveform');
+  }
+  const master = document.getElementById('volume');
+  if (!master || !document.getElementById('nowPlaying').contains(master)) {
+    throw new Error('master volume missing from now playing');
   }
   if (rows[0].querySelector('.list-kind').textContent !== 'One-shot') throw new Error('a kind label');
   if (rows[2].querySelector('.list-kind').textContent !== 'Loop') throw new Error('c kind label');
@@ -72,8 +76,11 @@
     && dataset.kinds[c] === 'loop');
   log.push('dblclick on a checked sample cycles every checked sample');
 
-  // 3. Volume slider writes the same level onto the selection.
+  // 3. Pencil editor's volume slider writes the same level onto the selection.
+  rowFor('a_alpha.wav').querySelector('.list-edit-btn').click();
   const slider = rowFor('a_alpha.wav').querySelector('.list-vol');
+  if (!slider) throw new Error('editor did not show the volume slider');
+  if (rowFor('b_beta.wav').querySelector('.list-vol')) throw new Error('other row showed a volume slider');
   slider.value = '40';
   slider.dispatchEvent(new Event('input', { bubbles: true }));
   slider.dispatchEvent(new Event('change', { bubbles: true }));
@@ -81,9 +88,11 @@
     && Math.abs(dataset.volumes[a] - 0.4) < 0.001
     && Math.abs(dataset.volumes[b] - 0.4) < 0.001
     && Math.abs(dataset.volumes[c] - 1) < 0.001);
-  const bSlider = rowFor('b_beta.wav').querySelector('.list-vol');
-  if (bSlider.value !== '40') throw new Error('paired slider ' + bSlider.value);
+  const volLabel = rowFor('a_alpha.wav').querySelector('.list-edit-vol-val');
+  if (!volLabel || volLabel.textContent !== '40%') throw new Error('volume label ' + (volLabel && volLabel.textContent));
   log.push('volume slider sets the checked samples together');
+  rowFor('a_alpha.wav').querySelector('.list-edit-btn').click();
+  if (rowFor('a_alpha.wav').querySelector('.list-vol')) throw new Error('volume slider stayed after close');
 
   // 4. Pencil editor applies one attribute to the selection.
   before = snap();
@@ -97,6 +106,17 @@
     && dataset.categories[b] === 'Guitar'
     && dataset.categories[c] !== 'Guitar');
   log.push('instrument edit applies to the selection');
+
+  showContextMenu(a, 240, 240);
+  const quant = [...document.querySelectorAll('#ctxMenu .ctx-item')]
+    .find((el) => el.textContent === 'Trim to quant');
+  if (!quant) throw new Error('trim to quant missing for a checked pair');
+  quant.click();
+  await waitFor(() => {
+    const n = document.getElementById('notice');
+    return n && !n.hidden && n.textContent.includes('Already a 1:1 pair');
+  });
+  log.push('trim to quant sees an exact pair and leaves the files alone');
 
   // 5. Context menu adds the selection to a playlist.
   showContextMenu(a, 240, 240);
@@ -187,6 +207,14 @@
   if (playingIdx !== c || !currentSource) throw new Error('scrub stopped playback');
   log.push('waveform drag seeks the playhead');
 
+  document.getElementById('npWave').dispatchEvent(new MouseEvent('contextmenu', {
+    bubbles: true, cancelable: true, clientX: 40, clientY: 40, button: 2,
+  }));
+  await waitFor(() => params.view === 'editor' && sectionEditPath === dataset.paths[c]);
+  log.push('right-click on now playing opens that sample in the editor');
+  document.getElementById('seClose').click();
+  await waitFor(() => params.view === 'list');
+
   const shuffle = document.getElementById('viewShuffle');
   const head = document.getElementById('listHead');
   const bar = document.getElementById('viewBar');
@@ -202,11 +230,12 @@
   if (!nameSort.classList.contains('sort-active')) throw new Error('name sort did not return');
   log.push('shuffle lives on the list headers and clears the column sort');
 
-  // Leave a readable picture: two checks, a lowered slider, a mid-file playhead.
+  // Leave a readable picture: two checks, the pencil editor on the lowered volume, a mid-file playhead.
   rowFor('a_alpha.wav').querySelector('.list-check')
     .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
   rowFor('b_beta.wav').querySelector('.list-check')
     .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  rowFor('a_alpha.wav').querySelector('.list-edit-btn').click();
 
   return {
     ok: true,
