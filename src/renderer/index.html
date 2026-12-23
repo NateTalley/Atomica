@@ -185,6 +185,16 @@
       </div>
       <p id="seEmpty" hidden>Check a sample in the list, or click ✂ on a row.</p>
       <canvas id="seWave" draggable="false"></canvas>
+      <div id="stemPanel" hidden>
+        <div class="stem-head">
+          <button id="stemPlay" type="button" title="Play the checked stems together">Play checked</button>
+          <button id="stemStop" type="button">Stop</button>
+          <span id="stemInfo"></span>
+          <button id="stemSave" type="button" class="primary" title="Write each checked stem as a new WAV beside the original">Save checked</button>
+          <button id="stemClose" type="button" title="Close the stems">✕</button>
+        </div>
+        <div id="stemRows"></div>
+      </div>
       <div class="se-controls">
         <button id="sePlay" type="button">Play section</button>
         <button id="sePause" type="button">Pause</button>
@@ -202,6 +212,17 @@
           <input type="range" id="seVol" min="0" max="100" step="1" value="100" />
         </label>
         <button id="seReset" type="button" title="Play the whole sample at full speed">Reset</button>
+        <span class="se-stems">
+          <button id="seStems" type="button" title="Separate drums, bass, vocals, guitars, keys and more with Meta's DeFormer model">Split stems</button>
+          <select id="seStemRange" title="What to split">
+            <option value="all">Whole sample</option>
+            <option value="section">Section</option>
+          </select>
+          <select id="seStemModel" title="Best separates more cleanly. Fast is about 2.5 times quicker and needs less memory.">
+            <option value="m">Best</option>
+            <option value="s">Fast</option>
+          </select>
+        </span>
         <button id="seSaveAs" type="button" class="primary" title="Write the section to a new file and keep the original">Save as new</button>
         <div class="se-more">
           <button id="seMore" type="button" title="More actions" aria-haspopup="true" aria-expanded="false">⋮</button>
@@ -233,6 +254,7 @@
   <script src="list-controls.js"></script>
   <script src="section-editor.js"></script>
   <script src="starmap.js"></script>
+  <script src="stem-panel.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
