@@ -1514,6 +1514,24 @@ function bindListPointer() {
     beginScrub(parseInt(row.dataset.idx, 10), canvas, e);
   });
 
+  // dragstart's target is the draggable row itself, never the control that was pressed,
+  // so a press on a slider or button turns the row's dragging off until the press ends.
+  // Without this, dragging the volume slider drags the whole row out as a file.
+  const ROW_CONTROLS = '.list-check, .list-vol, .list-edit-vol, input, select, .list-edit-btn, .list-section-btn, .list-fav-btn, canvas, button';
+  rowsEl.addEventListener('pointerdown', (e) => {
+    if (!e.target.closest(ROW_CONTROLS)) return;
+    const row = e.target.closest('.list-row');
+    if (!row || !row.draggable) return;
+    row.draggable = false;
+    const restore = () => {
+      row.draggable = true;
+      window.removeEventListener('pointerup', restore, true);
+      window.removeEventListener('pointercancel', restore, true);
+    };
+    window.addEventListener('pointerup', restore, true);
+    window.addEventListener('pointercancel', restore, true);
+  }, true);
+
   // Native file drag. preventDefault drops the HTML payload, then startDrag
   // attaches the sample as a real file. Audacity imports that and ignores a
   // drag that was started later from mousemove.
@@ -1523,7 +1541,7 @@ function bindListPointer() {
       e.preventDefault();
       return;
     }
-    if (e.target.closest('.list-check, .list-vol, .list-edit-vol, select, .list-edit-btn, .list-section-btn, .list-fav-btn, canvas, button')) {
+    if (e.target.closest(ROW_CONTROLS)) {
       e.preventDefault();
       return;
     }
@@ -2037,8 +2055,13 @@ function beginScrub(idx, canvas, e) {
 
 function applyVolume(idx, value) {
   if (!dataset || !Number.isFinite(idx)) return;
+  setSampleVolumes(affectedPaths(idx), value);
+}
+
+// Sets and saves the volume of exactly these samples (the editor changes only its own).
+function setSampleVolumes(paths, value) {
+  if (!dataset || !paths.length) return;
   const level = Math.min(1, Math.max(0, value));
-  const paths = affectedPaths(idx);
   for (const p of paths) {
     const i = dataset.paths.indexOf(p);
     if (i < 0) continue;
@@ -2055,6 +2078,7 @@ function applyVolume(idx, value) {
   if (sampleGain && audioCtx && playingIdx >= 0 && paths.includes(dataset.paths[playingIdx])) {
     sampleGain.gain.setValueAtTime(level, audioCtx.currentTime);
   }
+  if (sectionEditPath && paths.includes(sectionEditPath)) syncEditorVolume();
   scheduleVolumeSave();
 }
 
@@ -2759,11 +2783,23 @@ function syncSectionEditor() {
   const rate = $('seRate');
   if (document.activeElement !== rate) rate.value = String(Math.round(SectionEditor.clampRate(sec.rate) * 100));
   $('seRateVal').textContent = SectionEditor.formatRate(sec.rate);
+  syncEditorVolume();
   const trim = SectionEditor.isTrimFraction(sec.start, sec.end);
   $('seSave').disabled = !trim;
   $('seSaveAs').disabled = !trim;
   syncTransportButtons();
   drawSectionWave();
+}
+
+// The editor's volume is the sample's own saved volume, the same one the list's edit mode sets.
+function syncEditorVolume() {
+  const slider = $('seVol');
+  if (!slider || !sectionEditPath || !dataset) return;
+  const idx = dataset.paths.indexOf(sectionEditPath);
+  if (idx < 0) return;
+  const pct = Math.round(sampleVolume(idx) * 100);
+  if (document.activeElement !== slider) slider.value = String(pct);
+  $('seVolVal').textContent = `${pct}%`;
 }
 
 function drawSectionWave() {
@@ -2912,6 +2948,12 @@ function bindSectionEditor() {
     applySectionToPlaying();
     if (params && params.view === 'list') renderListWindow();
   });
+  $('seVol').addEventListener('input', () => {
+    if (!sectionEditPath) return;
+    setSampleVolumes([sectionEditPath], parseInt($('seVol').value, 10) / 100);
+  });
+  $('seVol').addEventListener('change', () => flushVolumeSave());
+
   $('seRate').addEventListener('input', () => {
     if (!sectionEditPath) return;
     const sec = ensureSection(sectionEditPath);
