@@ -236,7 +236,9 @@ body {
   display: block;
   border-radius: 4px;
   background: #1a140e;
+  cursor: grab;
 }
+#npWave:active { cursor: grabbing; }
 #npName {
   font-size: 12px;
   overflow: hidden;
@@ -257,6 +259,13 @@ body {
   background: rgba(255, 193, 7, 0.16);
   box-shadow: 0 0 8px rgba(255, 193, 7, 0.25);
 }
+#nowPlaying .np-master {
+  margin: 0;
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+#nowPlaying .np-master input[type="range"] { margin-top: 2px; }
 
 section h2 {
   font-size: 11px;
@@ -575,7 +584,7 @@ input[type="range"] {
 }
 #listHead {
   display: grid;
-  grid-template-columns: 22px 132px 70px 52px minmax(72px, 1fr) 64px 40px minmax(80px, 0.9fr) 78px;
+  grid-template-columns: 22px 132px 52px minmax(72px, 1fr) 64px 40px minmax(168px, 1.2fr) 78px;
   gap: 8px;
   padding: 0 10px;
   height: 28px;
@@ -618,7 +627,7 @@ input[type="range"] {
 }
 .list-row {
   display: grid;
-  grid-template-columns: 22px 132px 70px 52px minmax(72px, 1fr) 64px 40px minmax(80px, 0.9fr) 78px;
+  grid-template-columns: 22px 132px 52px minmax(72px, 1fr) 64px 40px minmax(168px, 1.2fr) 78px;
   gap: 8px;
   padding: 0 10px;
   height: 36px;
@@ -677,8 +686,19 @@ input[type="checkbox"]:focus-visible {
 .list-check {
   justify-self: center;
 }
-.list-vol {
-  width: 100%;
+.list-edit-vol {
+  flex: 1 1 120px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 96px;
+  margin: 0;
+  cursor: pointer;
+}
+.list-edit-vol .list-vol {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 48px;
   margin: 0;
   height: 14px;
   accent-color: var(--accent);
@@ -752,7 +772,6 @@ input[type="checkbox"]:focus-visible {
 }
 
 /* ---------- list edit mode ---------- */
-#listHead span.no-sort { cursor: default; }
 
 /* Per-row tag editor: the pencil fades in on hover, stays lit while editing. */
 .list-actions {
@@ -839,6 +858,24 @@ input[type="checkbox"]:focus-visible {
 }
 .list-tags.edit .list-edit-instr,
 .list-tags.edit .list-edit-genre { flex: 1 1 0; min-width: 0; }
+.list-tags.edit .list-edit-vol span {
+  flex: 0 0 auto;
+  max-width: none;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: default;
+}
+.list-tags.edit .list-edit-vol-name { color: var(--dim); }
+.list-tags.edit .list-edit-vol-val {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  min-width: 28px;
+}
 
 /* ---------- section editor ---------- */
 #sectionEditor {

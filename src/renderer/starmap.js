@@ -234,17 +234,22 @@ class Starmap {
       downIdx = idx;
       dragStarted = false;
       panning = idx < 0;
+      // Only a star starts a file drag. Empty space stays a pan.
+      c.draggable = idx >= 0;
+    });
+
+    c.addEventListener('dragstart', (e) => {
+      if (downIdx < 0) {
+        e.preventDefault();
+        return;
+      }
+      e.preventDefault();
+      dragStarted = true;
+      if (this.handlers.onDragStart) this.handlers.onDragStart(downIdx);
     });
 
     c.addEventListener('mousemove', (e) => {
-      if (downPos && downIdx >= 0 && !dragStarted) {
-        const d = Math.hypot(e.offsetX - downPos.x, e.offsetY - downPos.y);
-        if (d > 6) {
-          dragStarted = true;
-          if (this.handlers.onDragStart) this.handlers.onDragStart(downIdx);
-        }
-        return;
-      }
+      if (downPos && downIdx >= 0 && !dragStarted) return;
       if (panning && downPos) {
         this.view.cx -= (e.offsetX - downPos.x) / this.view.scale;
         this.view.cy += (e.offsetY - downPos.y) / this.view.scale;

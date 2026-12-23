@@ -1,0 +1,113 @@
+{
+  "version": "v1",
+  "heads": {
+    "instrument": {
+      "file": "instrument.onnx",
+      "model": "mlp",
+      "labels": [
+        "kick",
+        "snare",
+        "clap",
+        "rim",
+        "hat_closed",
+        "hat_open",
+        "cymbal",
+        "tom",
+        "perc",
+        "808",
+        "bass",
+        "lead",
+        "pad",
+        "pluck",
+        "keys",
+        "piano",
+        "guitar",
+        "strings",
+        "brass",
+        "woodwind",
+        "vocal",
+        "fx"
+      ],
+      "thresholds": [
+        0.9249999999999999,
+        0.625,
+        0.725,
+        0.825,
+        0.7,
+        0.75,
+        0.9,
+        0.525,
+        0.39999999999999997,
+        0.15,
+        0.575,
+        0.05,
+        0.27499999999999997,
+        0.125,
+        0.2,
+        0.95,
+        0.37499999999999994,
+        0.95,
+        0.85,
+        0.05,
+        0.575,
+        0.825
+      ],
+      "trained_from": "20261103-201446-instrument-mlp",
+      "macro_f1_tuned": 0.6441123020061718
+    },
+    "kind": {
+      "file": "kind.onnx",
+      "model": "mlp",
+      "labels": [
+        "oneshot",
+        "loop"
+      ],
+      "thresholds": [
+        0.075,
+        0.9249999999999999
+      ],
+      "trained_from": "20261103-204807-kind-mlp",
+      "macro_f1_tuned": 0.9766269868881561
+    },
+    "genre": {
+      "file": "genre.onnx",
+      "model": "logreg",
+      "labels": [
+        "hip_hop",
+        "electronic",
+        "funk_soul",
+        "jazz",
+        "blues",
+        "rock",
+        "pop",
+        "folk_country",
+        "latin"
+      ],
+      "thresholds": [
+        0.65,
+        0.825,
+        0.65,
+        0.7,
+        0.75,
+        0.725,
+        0.85,
+        0.775,
+        0.7999999999999999
+      ],
+      "trained_from": "20261103-213414-genre-logreg",
+      "macro_f1_tuned": 0.6523904336451593
+    }
+  },
+  "clap": {
+    "model_id": "Xenova/clap-htsat-unfused",
+    "onnx_file": "onnx/audio_model_quantized.onnx",
+    "checkpoint_sha256": "3fcff2c8824e7bcb83a983f2a49edab3b60cbcf4872ac70efee517355173bd1f",
+    "embedding": "projected",
+    "sample_rate": 48000,
+    "max_sec": 10,
+    "short_audio": "repeatpad",
+    "long_audio": "first_10s",
+    "resample": "linear"
+  },
+  "input_dim": 512
+}

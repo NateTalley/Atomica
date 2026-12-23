@@ -289,6 +289,7 @@ function buildControls() {
     startPlayback(idx, 0);
   });
   $('npPause').addEventListener('click', () => pauseTransport());
+  bindNowPlayingWave();
 
   $('addFolder').addEventListener('click', async () => renderFolders(await api.pickFolder()));
   $('rescanBtn').addEventListener('click', () => api.rescan());
@@ -1121,6 +1122,7 @@ function onCheckClick(box, shiftKey) {
 function makeListRow() {
   const row = document.createElement('div');
   row.className = 'list-row';
+  row.draggable = true;
   const check = document.createElement('input');
   check.type = 'checkbox';
   check.className = 'list-check';
@@ -1130,15 +1132,6 @@ function makeListRow() {
   canvas.width = LIST_WAVE_W * 2;
   canvas.height = LIST_WAVE_H * 2;
   canvas.draggable = false;
-  const vol = document.createElement('input');
-  vol.type = 'range';
-  vol.className = 'list-vol';
-  vol.min = '0';
-  vol.max = '100';
-  vol.step = '1';
-  vol.value = '100';
-  vol.tabIndex = -1;
-  vol.title = 'Sample volume';
   const dur = document.createElement('div');
   dur.className = 'list-dur';
   const name = document.createElement('div');
@@ -1162,7 +1155,7 @@ function makeListRow() {
   edit.type = 'button';
   edit.tabIndex = -1;
   edit.textContent = '✎';
-  edit.title = 'Edit tags';
+  edit.title = 'Edit sample';
   const fav = document.createElement('button');
   fav.className = 'list-fav-btn';
   fav.type = 'button';
@@ -1170,7 +1163,7 @@ function makeListRow() {
   fav.title = 'Add to favorites';
   fav.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
   actions.append(sectionBtn, edit, fav);
-  row.append(check, canvas, vol, dur, name, kind, bpm, tags, actions);
+  row.append(check, canvas, dur, name, kind, bpm, tags, actions);
   row.addEventListener('change', (e) => {
     if (e.target.classList.contains('list-vol')) {
       flushVolumeSave();
@@ -1266,6 +1259,37 @@ function sampleVolume(idx) {
   return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 1;
 }
 
+function paintVolumeEditor(label, pct) {
+  const val = label.querySelector('.list-edit-vol-val');
+  if (val) val.textContent = `${pct}%`;
+  const vol = label.querySelector('.list-vol');
+  if (!vol) return;
+  const title = `Sample volume ${pct}%`;
+  vol.title = title;
+  label.title = title;
+  if (document.activeElement !== vol) vol.value = String(pct);
+}
+
+function makeVolumeEditor(pct) {
+  const label = document.createElement('label');
+  label.className = 'list-edit-vol';
+  const name = document.createElement('span');
+  name.className = 'list-edit-vol-name';
+  name.textContent = 'Vol';
+  const val = document.createElement('span');
+  val.className = 'list-edit-vol-val';
+  const vol = document.createElement('input');
+  vol.type = 'range';
+  vol.className = 'list-vol';
+  vol.min = '0';
+  vol.max = '100';
+  vol.step = '1';
+  vol.tabIndex = -1;
+  label.append(name, val, vol);
+  paintVolumeEditor(label, pct);
+  return label;
+}
+
 function paintListRow(row, idx) {
   row.dataset.idx = String(idx);
   const path = dataset.paths[idx];
@@ -1279,10 +1303,6 @@ function paintListRow(row, idx) {
     : 'Edit section';
   const check = row.querySelector('.list-check');
   check.checked = selectedPaths.has(path);
-  const vol = row.querySelector('.list-vol');
-  const pct = Math.round(sampleVolume(idx) * 100);
-  if (document.activeElement !== vol) vol.value = String(pct);
-  vol.title = `Sample volume ${pct}%`;
   drawWaveform(row.querySelector('canvas'), idx);
   const favBtn = row.querySelector('.list-fav-btn');
   const favSet = playlistPathSets.get('pl_favorites');
@@ -1318,10 +1338,23 @@ function paintListRow(row, idx) {
     for (const o of ks.options) o.textContent = o.value === 'loop' ? 'Loop' : 'One-shot';
     bpmEl.textContent = kind === 'loop' && bpm != null ? String(bpm) : '—';
     tags.classList.add('edit');
-    tags.replaceChildren(
-      makeTagSelect('list-edit-instr', ['—', ...tagVocab.instruments], instr && instr !== '…' ? instr : '—'),
-      makeTagSelect('list-edit-genre', ['—', ...tagVocab.genres], genre && genre !== '…' ? genre : '—'),
-    );
+    const pct = Math.round(sampleVolume(idx) * 100);
+    let volLabel = tags.querySelector('.list-edit-vol');
+    const hadVol = !!volLabel;
+    if (!volLabel) volLabel = makeVolumeEditor(pct);
+    else paintVolumeEditor(volLabel, pct);
+    const instrSel = makeTagSelect('list-edit-instr', ['—', ...tagVocab.instruments], instr && instr !== '…' ? instr : '—');
+    const genreSel = makeTagSelect('list-edit-genre', ['—', ...tagVocab.genres], genre && genre !== '…' ? genre : '—');
+    if (!hadVol) {
+      tags.replaceChildren(instrSel, genreSel, volLabel);
+    } else {
+      const existingInstr = tags.querySelector('.list-edit-instr');
+      const existingGenre = tags.querySelector('.list-edit-genre');
+      if (existingInstr) existingInstr.replaceWith(instrSel);
+      else tags.insertBefore(instrSel, volLabel);
+      if (existingGenre) existingGenre.replaceWith(genreSel);
+      else volLabel.before(genreSel);
+    }
     return;
   }
 
@@ -1481,13 +1514,56 @@ function bindListPointer() {
     beginScrub(parseInt(row.dataset.idx, 10), canvas, e);
   });
 
+  // dragstart's target is the draggable row itself, never the control that was pressed,
+  // so a press on a slider or button turns the row's dragging off until the press ends.
+  // Without this, dragging the volume slider drags the whole row out as a file.
+  const ROW_CONTROLS = '.list-check, .list-vol, .list-edit-vol, input, select, .list-edit-btn, .list-section-btn, .list-fav-btn, canvas, button';
+  rowsEl.addEventListener('pointerdown', (e) => {
+    if (!e.target.closest(ROW_CONTROLS)) return;
+    const row = e.target.closest('.list-row');
+    if (!row || !row.draggable) return;
+    row.draggable = false;
+    const restore = () => {
+      row.draggable = true;
+      window.removeEventListener('pointerup', restore, true);
+      window.removeEventListener('pointercancel', restore, true);
+    };
+    window.addEventListener('pointerup', restore, true);
+    window.addEventListener('pointercancel', restore, true);
+  }, true);
+
+  // Native file drag. preventDefault drops the HTML payload, then startDrag
+  // attaches the sample as a real file. Audacity imports that and ignores a
+  // drag that was started later from mousemove.
+  rowsEl.addEventListener('dragstart', (e) => {
+    const row = e.target.closest('.list-row');
+    if (!row || !dataset) {
+      e.preventDefault();
+      return;
+    }
+    if (e.target.closest(ROW_CONTROLS)) {
+      e.preventDefault();
+      return;
+    }
+    const idx = parseInt(row.dataset.idx, 10);
+    const file = dataset.paths[idx];
+    if (!file) {
+      e.preventDefault();
+      return;
+    }
+    e.preventDefault();
+    dragStarted = true;
+    osDragPath = file;
+    api.startDrag(file);
+  });
+
   rowsEl.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
     const editRow = e.target.closest('.list-row');
     if (editingIdx >= 0 && !e.target.closest('select')) {
       if (!editRow || parseInt(editRow.dataset.idx, 10) !== editingIdx) closeRowEditor();
     }
-    if (e.target.closest('.list-check, .list-vol, .list-kind, select, .list-edit-btn, .list-section-btn, .list-fav-btn, canvas')) return;
+    if (e.target.closest('.list-check, .list-vol, .list-edit-vol, .list-kind, select, .list-edit-btn, .list-section-btn, .list-fav-btn, canvas')) return;
     const chip = e.target.closest('.list-tags span');
     if (chip && chip.dataset.val) {
       toggleListTag(chip);
@@ -1500,15 +1576,6 @@ function bindListPointer() {
     downIdx = parseInt(row.dataset.idx, 10);
     downPos = { x: e.clientX, y: e.clientY };
     dragStarted = false;
-  });
-
-  window.addEventListener('mousemove', (e) => {
-    if (downIdx < 0 || !downPos || dragStarted) return;
-    if (Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 6) {
-      dragStarted = true;
-      osDragPath = dataset.paths[downIdx];
-      api.startDrag(osDragPath);
-    }
   });
 
   window.addEventListener('mouseup', () => {
@@ -1880,6 +1947,36 @@ function setFocus(idx) {
   syncNowPlaying();
 }
 
+// The now-playing waveform is the sample on screen: drag it out like a list row,
+// and right-click it to open that sample in the editor.
+function bindNowPlayingWave() {
+  const canvas = $('npWave');
+  if (!canvas) return;
+
+  canvas.addEventListener('dragstart', (e) => {
+    const idx = focusIndex();
+    if (idx < 0 || !dataset) {
+      e.preventDefault();
+      return;
+    }
+    const file = dataset.paths[idx];
+    if (!file) {
+      e.preventDefault();
+      return;
+    }
+    e.preventDefault();
+    osDragPath = file;
+    api.startDrag(file);
+  });
+
+  canvas.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    const idx = focusIndex();
+    if (idx < 0) return;
+    openSectionEditor(idx);
+  });
+}
+
 function syncNowPlaying() {
   const name = $('npName');
   const canvas = $('npWave');
@@ -1958,25 +2055,30 @@ function beginScrub(idx, canvas, e) {
 
 function applyVolume(idx, value) {
   if (!dataset || !Number.isFinite(idx)) return;
+  setSampleVolumes(affectedPaths(idx), value);
+}
+
+// Sets and saves the volume of exactly these samples (the editor changes only its own).
+function setSampleVolumes(paths, value) {
+  if (!dataset || !paths.length) return;
   const level = Math.min(1, Math.max(0, value));
-  const paths = affectedPaths(idx);
   for (const p of paths) {
     const i = dataset.paths.indexOf(p);
     if (i < 0) continue;
     dataset.volumes[i] = level;
     pendingVolumes.set(p, level);
   }
+  const pct = Math.round(level * 100);
   for (const row of $('listRows').children) {
     const i = parseInt(row.dataset.idx, 10);
     if (!Number.isFinite(i) || !paths.includes(dataset.paths[i])) continue;
-    const slider = row.querySelector('.list-vol');
-    if (!slider) continue;
-    if (document.activeElement !== slider) slider.value = String(Math.round(level * 100));
-    slider.title = `Sample volume ${Math.round(level * 100)}%`;
+    const label = row.querySelector('.list-edit-vol');
+    if (label) paintVolumeEditor(label, pct);
   }
   if (sampleGain && audioCtx && playingIdx >= 0 && paths.includes(dataset.paths[playingIdx])) {
     sampleGain.gain.setValueAtTime(level, audioCtx.currentTime);
   }
+  if (sectionEditPath && paths.includes(sectionEditPath)) syncEditorVolume();
   scheduleVolumeSave();
 }
 
@@ -2341,6 +2443,103 @@ async function toggleFavorite(idx) {
   refreshList(false);
 }
 
+function formatTrim(sec) {
+  if (sec < 1) return `${Math.max(1, Math.round(sec * 1000))} ms`;
+  return `${sec.toFixed(2)} s`;
+}
+
+function sliceQuant(buf, keepSec) {
+  const frames = Math.round(keepSec * buf.sampleRate);
+  const end = Math.max(1, Math.min(buf.length, frames));
+  if (end >= buf.length) return null;
+  const channels = [];
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    channels.push(buf.getChannelData(c).slice(0, end));
+  }
+  return channels;
+}
+
+// Check two samples. If their lengths are almost 1:1, 2:1, 4:1, 8:1…,
+// cut the tails so the kept audio is that ratio exactly. Originals stay.
+async function trimPairToQuant(paths) {
+  if (!dataset || sectionSaving) return;
+  if (!paths || paths.length !== 2) {
+    showNotice({ msg: 'Check two samples to trim them to a quant pair.' });
+    return;
+  }
+  const idxA = dataset.paths.indexOf(paths[0]);
+  const idxB = dataset.paths.indexOf(paths[1]);
+  if (idxA < 0 || idxB < 0) return;
+  const nameA = dataset.names[idxA];
+  const nameB = dataset.names[idxB];
+  let bufA;
+  let bufB;
+  try {
+    bufA = await loadAudioBuffer(idxA);
+    bufB = await loadAudioBuffer(idxB);
+  } catch (e) {
+    showNotice({ msg: `Couldn't read the pair: ${e.message}` });
+    return;
+  }
+  const plan = SectionEditor.quantPair(bufA.duration, bufB.duration);
+  if (!plan) {
+    showNotice({ msg: 'Those samples are too short to quantize.' });
+    return;
+  }
+  if (!plan.ok) {
+    const measured = plan.measured.toFixed(2);
+    showNotice({ msg: `These aren't close to a 1:1, 2:1, 4:1, or 8:1 pair (they're ${measured}:1).` });
+    return;
+  }
+  const trimA = bufA.duration - plan.keepA;
+  const trimB = bufB.duration - plan.keepB;
+  if (trimA < 0.001 && trimB < 0.001) {
+    showNotice({ msg: `Already a ${plan.ratio}:1 pair.` });
+    return;
+  }
+  const bits = [];
+  if (trimA >= 0.001) bits.push(`${formatTrim(trimA)} off "${nameA}"`);
+  if (trimB >= 0.001) bits.push(`${formatTrim(trimB)} off "${nameB}"`);
+  const ok = await askName({
+    title: `Trim to a ${plan.ratio}:1 pair? ${bits.join(', ')}. Starts stay put. Originals stay.`,
+    confirmLabel: 'Trim',
+    hideInput: true,
+  });
+  if (ok == null) return;
+
+  const jobs = [
+    [paths[0], nameA, bufA, plan.keepA],
+    [paths[1], nameB, bufB, plan.keepB],
+  ];
+  sectionSaving = true;
+  try {
+    if (playingIdx === idxA || playingIdx === idxB) stopAudio();
+    const saved = [];
+    for (const [path, name, buf, keepSec] of jobs) {
+      const channels = sliceQuant(buf, keepSec);
+      if (!channels) continue;
+      const result = await api.saveSection({
+        path,
+        mode: 'copy',
+        fileName: SectionEditor.quantFileName(name, plan.ratio, dataset.names),
+        sampleRate: buf.sampleRate,
+        channels,
+      });
+      if (result && result.name) saved.push(result.name);
+    }
+    const listed = saved.map((n) => `"${n}"`).join(' and ');
+    showNotice({
+      msg: saved.length
+        ? `Trimmed to ${plan.ratio}:1. Saved ${listed}. Originals are unchanged.`
+        : `Already a ${plan.ratio}:1 pair.`,
+    });
+  } catch (e) {
+    showNotice({ msg: `Couldn't trim the pair: ${e.message}` });
+  } finally {
+    sectionSaving = false;
+  }
+}
+
 // ---- context menu (right-click on map or list) ----
 
 let ctxMenuIdx = -1;
@@ -2404,6 +2603,12 @@ function showContextMenu(idx, x, y) {
   }
 
   items.push({ label: 'Edit section', action: () => openSectionEditor(idx) });
+  if (paths.length === 2) {
+    items.push({
+      label: 'Trim to quant',
+      action: () => trimPairToQuant(paths),
+    });
+  }
   items.push({
     label: paths.length > 1 ? `Exclude ${paths.length} samples from library` : 'Exclude from library',
     action: () => excludeSamples(paths),
@@ -2578,11 +2783,23 @@ function syncSectionEditor() {
   const rate = $('seRate');
   if (document.activeElement !== rate) rate.value = String(Math.round(SectionEditor.clampRate(sec.rate) * 100));
   $('seRateVal').textContent = SectionEditor.formatRate(sec.rate);
+  syncEditorVolume();
   const trim = SectionEditor.isTrimFraction(sec.start, sec.end);
   $('seSave').disabled = !trim;
   $('seSaveAs').disabled = !trim;
   syncTransportButtons();
   drawSectionWave();
+}
+
+// The editor's volume is the sample's own saved volume, the same one the list's edit mode sets.
+function syncEditorVolume() {
+  const slider = $('seVol');
+  if (!slider || !sectionEditPath || !dataset) return;
+  const idx = dataset.paths.indexOf(sectionEditPath);
+  if (idx < 0) return;
+  const pct = Math.round(sampleVolume(idx) * 100);
+  if (document.activeElement !== slider) slider.value = String(pct);
+  $('seVolVal').textContent = `${pct}%`;
 }
 
 function drawSectionWave() {
@@ -2731,6 +2948,12 @@ function bindSectionEditor() {
     applySectionToPlaying();
     if (params && params.view === 'list') renderListWindow();
   });
+  $('seVol').addEventListener('input', () => {
+    if (!sectionEditPath) return;
+    setSampleVolumes([sectionEditPath], parseInt($('seVol').value, 10) / 100);
+  });
+  $('seVol').addEventListener('change', () => flushVolumeSave());
+
   $('seRate').addEventListener('input', () => {
     if (!sectionEditPath) return;
     const sec = ensureSection(sectionEditPath);
