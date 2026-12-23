@@ -11,7 +11,9 @@ contextBridge.exposeInMainWorld('atomica', {
   setEmbeddings: (b) => ipcRenderer.invoke('set-embeddings', b),
   readAudio: (p) => ipcRenderer.invoke('read-audio', p),
   decodeAudio: (p) => ipcRenderer.invoke('decode-audio', p),
-  startDrag: (p) => ipcRenderer.send('start-drag', p),
+  // Sync so startDrag runs before the dragstart event returns. Audacity
+  // ignores a file drop that is attached on a later turn.
+  startDrag: (p) => ipcRenderer.sendSync('start-drag', p),
   reveal: (p) => ipcRenderer.send('reveal', p),
   playlistsGet: () => ipcRenderer.invoke('playlists:get'),
   playlistsCreate: (name) => ipcRenderer.invoke('playlists:create', name),

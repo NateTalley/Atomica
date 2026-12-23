@@ -70,12 +70,15 @@
     </div>
 
     <div id="nowPlaying">
-      <canvas id="npWave" width="640" height="144"></canvas>
+      <canvas id="npWave" width="640" height="144" draggable="true" title="Drag into Audacity or another DAW. Right-click to edit."></canvas>
       <div id="npName">Nothing selected</div>
       <div id="npTransport">
         <button id="npPlay" type="button" disabled aria-label="Play">▶</button>
         <button id="npPause" type="button" disabled aria-label="Pause">❚❚</button>
       </div>
+      <label class="field slider np-master" title="Master volume">Master <span id="volumeVal"></span>
+        <input type="range" id="volume" min="0" max="100" step="1" />
+      </label>
     </div>
   </div>
 
@@ -129,9 +132,6 @@
             <option value="brightness">Brightness</option>
           </select>
         </label>
-        <label class="field slider">Volume <span id="volumeVal"></span>
-          <input type="range" id="volume" min="0" max="100" step="1" />
-        </label>
       </section>
     </div>
     <button id="exploreBanner" type="button">Click here to explore your sound</button>
@@ -158,7 +158,6 @@
       <div id="listHead">
         <input type="checkbox" id="listSelectAll" class="list-head-check" title="Select all shown samples" />
         <span data-sort="waveform">Waveform</span>
-        <span class="no-sort" title="Per-sample volume">Vol</span>
         <span data-sort="duration">Length</span>
         <span data-sort="name" class="sort-active">Name</span>
         <span data-sort="kind">Type</span>

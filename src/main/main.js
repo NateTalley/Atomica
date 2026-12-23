@@ -1025,9 +1025,14 @@ function registerIpc() {
     return { sr, data };
   });
 
+  // The renderer calls this with sendSync, so every path must set returnValue:
+  // without a reply the renderer waits forever and the whole window freezes.
   ipcMain.on('start-drag', (e, p) => {
-    if (!library.has(p)) return;
-    e.sender.startDrag({ file: p, icon: dragIcon });
+    try {
+      if (library.has(p)) e.sender.startDrag({ file: path.resolve(p), icon: dragIcon });
+    } finally {
+      e.returnValue = true;
+    }
   });
 
   ipcMain.on('reveal', (_e, p) => {

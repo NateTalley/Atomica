@@ -149,6 +149,53 @@
     return uniqueFileName(`${stem} (cut)${ext}`, taken);
   }
 
+  // Two loops of nearly the same tempo, one about 1, 2, 4, 8… times the other.
+  // Trim only the tail so the kept lengths are an exact power-of-two ratio.
+  // The starts stay put: that is the downbeat they already share.
+  const QUANT_RATIOS = [1, 2, 4, 8, 16, 32];
+  const QUANT_SLACK = 0.08;
+
+  function quantPair(durationA, durationB) {
+    const a = Number(durationA);
+    const b = Number(durationB);
+    if (!(a > 0.05) || !(b > 0.05)) return null;
+    const measured = Math.max(a, b) / Math.min(a, b);
+    let ratio = QUANT_RATIOS[0];
+    let rel = Infinity;
+    for (const q of QUANT_RATIOS) {
+      const err = Math.abs(measured - q) / q;
+      if (err < rel) {
+        ratio = q;
+        rel = err;
+      }
+    }
+    if (rel > QUANT_SLACK) return { ok: false, measured, nearest: ratio, rel };
+    const shortDur = Math.min(a, b);
+    const longDur = Math.max(a, b);
+    const unit = Math.min(shortDur, longDur / ratio);
+    const longKeep = ratio * unit;
+    const keepA = a <= b ? unit : longKeep;
+    const keepB = a <= b ? longKeep : unit;
+    return {
+      ok: true,
+      ratio,
+      measured,
+      rel,
+      keepA,
+      keepB,
+      endA: keepA / a,
+      endB: keepB / b,
+    };
+  }
+
+  function quantFileName(originalName, ratio, taken) {
+    const wav = wavFileName(originalName);
+    const ext = extname(wav);
+    const stem = wav.slice(0, wav.length - ext.length);
+    const tag = `${ratio}-1`;
+    return uniqueFileName(`${stem} (${tag})${ext}`, taken);
+  }
+
   function asFloat32(ch) {
     if (ch instanceof Float32Array) return ch;
     if (ArrayBuffer.isView(ch)) return new Float32Array(ch.buffer, ch.byteOffset, ch.length);
@@ -250,6 +297,8 @@
     wavFileName,
     uniqueFileName,
     cutFileName,
+    quantPair,
+    quantFileName,
     mixDown,
     peakEnvelope,
     encodeWav,
