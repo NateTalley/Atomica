@@ -17,7 +17,7 @@
   el('seStemModel').value = 's';
   const t0 = Date.now();
   el('seStems').click();
-  await waitFor(() => !el('nameDialog').hidden || !el('stemPanel').hidden || !el('progressWrap').hidden, 10000, 'start');
+  if ((await window.atomica.stemsStatus('s')).ready === false) await waitFor(() => !el('nameDialog').hidden, 10000, 'start');
   if (!el('nameDialog').hidden) {
     const title = el('nameDialogTitle').textContent;
     if (!title.includes('non-commercial')) throw new Error('license note missing: ' + title);
@@ -25,6 +25,15 @@
     steps.push('asked before downloading');
   }
   if (el('seStems').textContent !== 'Cancel split') throw new Error('no cancel button');
+
+  // Cancel before the main process has started anything.
+  if (!steps.length) {
+    el('seStems').click();
+    await waitFor(() => el('seStems').textContent === 'Split stems', 20000, 'early cancel');
+    if (!el('stemPanel').hidden) throw new Error('an early cancel still split');
+    steps.push('early cancel works');
+    el('seStems').click();
+  }
 
   // Cancel once the model is running, then split for real.
   await waitFor(() => /^Splitting/.test(el('progressText').textContent) && !el('progressWrap').hidden, 900000, 'model start');
@@ -45,6 +54,7 @@
 
   rows.find((r) => r.dataset.stem === on[0]).querySelector('.stem-solo').click();
   await waitFor(() => document.querySelectorAll('.stem-row.playing').length === 1, 8000, 'solo');
+  await setSampleVolumes([dataset.paths[idx]], 0.5);
   el('stemPlay').click();
   await waitFor(() => document.querySelectorAll('.stem-row.playing').length === on.length, 8000, 'play checked');
   await startPlayback(idx, 0);
@@ -58,6 +68,7 @@
   await waitFor(() => dataset.n === before + on.length, 20000, 'save');
   const wanted = `c_gamma (${on[0].replace(/_/g, ' ')}).wav`;
   if (!dataset.names.includes(wanted)) throw new Error('missing ' + wanted);
+  if (Math.abs(sampleVolume(dataset.names.indexOf(wanted)) - 0.5) > 0.01) throw new Error('the stem lost the sample volume');
   const after = (await window.atomica.readAudio(dataset.paths[dataset.names.indexOf('c_gamma.wav')])).byteLength;
   if (after !== originalBytes) throw new Error('the original changed');
   steps.push('save checked adds the stems and keeps the original');

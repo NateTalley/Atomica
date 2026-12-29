@@ -137,11 +137,11 @@ export function createStemSplitter({ baseDir, vendorIds, onProgress }) {
     const which = await build();
     // PyPI's own macOS wheel is the right one there; the per-GPU indexes are Windows and Linux.
     const index = process.platform === 'darwin' ? [] : ['--index-url', `https://download.pytorch.org/whl/${which}`];
-    if (await works('uv', ['--version'])) {
-      await run('uv', ['venv', '--python', '3.12', envDir]);
+    if (await works('uv', ['venv', '--python', '3.12', envDir])) {
       await run('uv', ['pip', 'install', '--python', python, TORCH, ...index]);
       await run('uv', ['pip', 'install', '--python', python, NUMPY]);
     } else {
+      await fs.rm(envDir, { recursive: true, force: true });
       const probe = ['-c', 'import sys; sys.exit(not ((3, 10) <= sys.version_info[:2] <= (3, 13)))'];
       const candidates = process.platform === 'win32'
         ? [['py', '-3.12'], ['py', '-3.13'], ['py', '-3.11'], ['python']] : [['python3.12'], ['python3']];
@@ -189,7 +189,14 @@ export function createStemSplitter({ baseDir, vendorIds, onProgress }) {
       const archive = path.join(baseDir, 'deformer-code.tar.gz');
       await download(CODE_URL, archive, { label: 'DeFormer code' });
       // Relative name: some tar builds read "C:" as a remote host.
-      await run('tar', ['-xzf', path.basename(archive)], { cwd: baseDir });
+      // Unpack aside and move into place, so an interrupted unpack never looks installed.
+      const unpack = path.join(baseDir, 'unpack');
+      await fs.rm(unpack, { recursive: true, force: true });
+      await fs.mkdir(unpack);
+      await run('tar', ['-xzf', `../${path.basename(archive)}`], { cwd: unpack });
+      await fs.rm(codeDir, { recursive: true, force: true });
+      await fs.rename(path.join(unpack, path.basename(codeDir)), codeDir);
+      await fs.rm(unpack, { recursive: true, force: true });
       await fs.rm(archive, { force: true });
     }
     if (!await exists(weightsPath(model))) {
@@ -258,6 +265,9 @@ export function createStemSplitter({ baseDir, vendorIds, onProgress }) {
       }
       results = { path: samplePath, stems: markSilent(stems) };
       return { path: samplePath, device, stems };
+    } catch (err) {
+      // An aborted download fails with its own error.
+      throw job.abort.signal.aborted ? new Error('cancelled') : err;
     } finally {
       job = null;
       onProgress(null);
