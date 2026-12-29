@@ -6,6 +6,7 @@ import zlib from 'node:zlib';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { pickAudioModel } from './analysis/clap.js';
+import { createStemSplitter, STEM_RATE } from './stems/stems.js';
 import '../renderer/list-controls.js';
 import '../renderer/section-editor.js';
 
@@ -13,10 +14,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SMOKE = process.argv.includes('--smoke');
 const LIST_SELF_TEST = process.argv.includes('--list-self-test');
 const SECTION_SELF_TEST = process.argv.includes('--section-self-test');
+const STEMS_SELF_TEST = process.argv.includes('--stems-self-test');
 const SECTION_DEMO = process.argv.includes('--section-demo');
 if (LIST_SELF_TEST) {
   app.setPath('userData', path.join(os.tmpdir(), 'atomica-list-self-test'));
-} else if (SECTION_SELF_TEST || SECTION_DEMO) {
+} else if (SECTION_SELF_TEST || SECTION_DEMO || STEMS_SELF_TEST) {
   app.setPath('userData', path.join(os.tmpdir(), 'atomica-section-self-test'));
 }
 const AUDIO_EXT = new Set(['.wav', '.wave', '.mp3', '.flac', '.ogg', '.oga']);
@@ -1149,6 +1151,15 @@ function registerIpc() {
   });
 
   ipcMain.handle('sample:transcribe', (_e, paths) => transcribeSamples(paths));
+
+  ipcMain.handle('stems:status', (_e, model) => stemSplitter().status(model));
+  ipcMain.handle('stems:split', (_e, req) => {
+    if (!req || !library.has(req.path)) throw new Error('unknown sample');
+    return stemSplitter().split(req);
+  });
+  ipcMain.handle('stems:cancel', () => stemSplitter().cancel());
+  ipcMain.handle('stems:read', (_e, name) => stemSplitter().readWav(name));
+  ipcMain.handle('stems:save', (_e, names) => saveStems(names));
 }
 
 function publishLibraryChange() {
@@ -1206,8 +1217,52 @@ async function transcribeSamplesNow(paths) {
   return { transcribed, failed, error };
 }
 
+let stems = null;
+function stemSplitter() {
+  if (!stems) {
+    stems = createStemSplitter({
+      baseDir: process.env.ATOMICA_STEMS_DIR || path.join(app.getPath('userData'), 'stems'),
+      vendorIds: async () => {
+        const info = await app.getGPUInfo('basic');
+        return (info.gpuDevice || []).map((d) => d.vendorId);
+      },
+      onProgress: (p) => send('stems-progress', p),
+    });
+  }
+  return stems;
+}
+
+// Write the chosen stems of the last split beside the sample they came from.
+async function saveStems(names) {
+  const list = [...new Set(Array.isArray(names) ? names : [])];
+  const source = stemSplitter().source();
+  if (!list.length || !source) throw new Error('no stems to save');
+  const genre = library.get(source)?.override?.genre;
+  const saved = [];
+  try {
+    for (const name of list) {
+      const channels = await stemSplitter().readChannels(name);
+      const base = SectionEditor.wavFileName(path.basename(source));
+      const result = await saveSampleSection({
+        path: source,
+        mode: 'copy',
+        fileName: `${base.slice(0, -path.extname(base).length)} (${name.replace(/_/g, ' ')}).wav`,
+        sampleRate: STEM_RATE,
+        channels,
+      }, { publish: false, override: genre ? { genre } : null });
+      saved.push(result.name);
+    }
+  } finally {
+    if (saved.length) {
+      await saveCache();
+      publishLibraryChange();
+    }
+  }
+  return saved;
+}
+
 // Write the selected PCM back as 16-bit WAV. Copy keeps the source file; replace overwrites it.
-async function saveSampleSection(req) {
+async function saveSampleSection(req, { publish = true, override } = {}) {
   const sourcePath = req && req.path;
   const entry = sourcePath ? library.get(sourcePath) : null;
   if (!entry) throw new Error('unknown sample');
@@ -1288,14 +1343,14 @@ async function saveSampleSection(req) {
       mfcc: analyzed.mfcc,
       emb: null,
       peaks: analyzed.peaks,
-      override: entry.override ? { ...entry.override } : null,
+      override: override !== undefined ? override : (entry.override ? { ...entry.override } : null),
     });
   }
 
-  await saveCache();
+  if (publish) await saveCache();
   if (playlistsChanged) await saveSettings();
-  sendDataset();
-  if (!SECTION_SELF_TEST && !LIST_SELF_TEST && state.params.mode === 'similarity') {
+  if (publish) sendDataset();
+  if (publish && !SECTION_SELF_TEST && !LIST_SELF_TEST && state.params.mode === 'similarity') {
     try { computeLayout(state.params); } catch (err) { console.error('layout after section save:', err); }
   }
   return {
@@ -1455,6 +1510,26 @@ async function runSectionSelfTest() {
   }
 }
 
+// Runs the real model, so the first run downloads it. STEMS_TEST_SAMPLE swaps in a real recording,
+// STEMS_TEST_SHOT saves a screenshot.
+async function runStemsSelfTest() {
+  try {
+    const sample = process.env.STEMS_TEST_SAMPLE;
+    if (sample) await fs.copyFile(sample, path.join(os.tmpdir(), 'atomica-section-fixtures', 'c_gamma.wav'));
+    const driver = await fs.readFile(path.join(__dirname, '../../test/stems-ui-driver.js'), 'utf8');
+    const result = await win.webContents.executeJavaScript(driver, true);
+    console.log('STEMS_UI', JSON.stringify(result));
+    if (process.env.STEMS_TEST_SHOT) {
+      await fs.writeFile(process.env.STEMS_TEST_SHOT, (await win.webContents.capturePage()).toPNG());
+    }
+    console.log('STEMS_UI OK');
+  } catch (e) {
+    console.error('STEMS_UI FAIL', e);
+    process.exitCode = 1;
+  }
+  app.quit();
+}
+
 // ------------------------------------------------------------ app
 
 async function createWindow() {
@@ -1480,7 +1555,7 @@ async function createWindow() {
     },
   });
   Menu.setApplicationMenu(null);
-  if (SMOKE || LIST_SELF_TEST || SECTION_SELF_TEST) {
+  if (SMOKE || LIST_SELF_TEST || SECTION_SELF_TEST || STEMS_SELF_TEST) {
     win.webContents.on('console-message', (_e, level, message) => {
       console.log(`[renderer:${level}] ${message}`);
     });
@@ -1494,17 +1569,19 @@ app.whenReady().then(async () => {
   if (ensureFavoritesPlaylist()) await saveSettings();
   await loadCache();
   if (LIST_SELF_TEST) await seedListSelfTest();
-  if (SECTION_SELF_TEST || SECTION_DEMO) await seedSectionSelfTest();
+  if (SECTION_SELF_TEST || SECTION_DEMO || STEMS_SELF_TEST) await seedSectionSelfTest();
   registerIpc();
   await createWindow();
   if (library.size) {
     // push cached data to renderer once it asks (request-dataset) — nothing to do here
   }
-  if (state.folders.length && !LIST_SELF_TEST && !SECTION_SELF_TEST && !SECTION_DEMO) rescan();
+  if (state.folders.length && !LIST_SELF_TEST && !SECTION_SELF_TEST && !SECTION_DEMO && !STEMS_SELF_TEST) rescan();
   if (LIST_SELF_TEST) {
     setTimeout(() => { runListSelfTest(); }, 700);
   } else if (SECTION_SELF_TEST) {
     setTimeout(() => { runSectionSelfTest(); }, 700);
+  } else if (STEMS_SELF_TEST) {
+    setTimeout(() => { runStemsSelfTest(); }, 700);
   } else if (SMOKE) {
     setTimeout(async () => {
       try {
@@ -1582,4 +1659,10 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => app.quit());
+let stemsDisposed = false;
+app.on('will-quit', (e) => {
+  if (!stems || stemsDisposed) return;
+  e.preventDefault();
+  stems.dispose().finally(() => { stemsDisposed = true; app.quit(); });
+});
 process.on('uncaughtException', (e) => { console.error('uncaught:', e); if (SMOKE) app.exit(1); });

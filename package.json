@@ -8,9 +8,10 @@
   "scripts": {
     "start": "electron .",
     "smoke": "electron . --smoke",
-    "test": "node --test test/list-controls.test.mjs test/section-editor.test.mjs",
+    "test": "node --test test/list-controls.test.mjs test/section-editor.test.mjs test/stems.test.mjs",
     "test:list-ui": "electron . --list-self-test",
-    "test:section-ui": "electron . --section-self-test"
+    "test:section-ui": "electron . --section-self-test",
+    "test:stems-ui": "electron . --stems-self-test"
   },
   "dependencies": {
     "@huggingface/transformers": "^3.3.0",

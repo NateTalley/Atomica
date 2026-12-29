@@ -1713,6 +1713,7 @@ function stopPlayhead() {
 }
 
 function stopAudio() {
+  StemPanel.stop();
   playGen++;
   playPending = false;
   paused = false;
@@ -1804,6 +1805,7 @@ function kickPlayhead() {
 }
 
 function beginSource(buf, offsetSec, gen, opts) {
+  StemPanel.stop();
   const resume = !!(opts && opts.resume);
   ensureAudio();
   stopSource();
@@ -2760,6 +2762,7 @@ function syncSectionChrome() {
   const controls = editor.querySelector('.se-controls');
   if (wave) wave.hidden = !haveSample;
   if (controls) controls.hidden = !haveSample;
+  StemPanel.sync(haveSample ? sectionEditPath : null);
   if (haveSample) syncSectionEditor();
   else if (onEditor) {
     $('seTitle').textContent = 'Editor';
@@ -2881,6 +2884,7 @@ let sectionRateAt = 0;
 let sectionRateTimer = 0;
 
 function bindSectionEditor() {
+  StemPanel.init();
   const canvas = $('seWave');
   canvas.addEventListener('pointerdown', (e) => {
     if (!sectionEditPath || e.button !== 0) return;

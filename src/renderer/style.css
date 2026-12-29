@@ -985,6 +985,28 @@ input[type="checkbox"]:focus-visible {
 #seMoreMenu button { width: 100%; text-align: left; white-space: nowrap; }
 .se-controls { overflow: visible; }
 
+/* ---------- stems ---------- */
+.se-stems { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.se-stems select { width: auto; padding: 3px 4px; font-size: 12px; margin: 0; }
+#stemPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 60%;
+}
+#stemPanel[hidden] { display: none; }
+.stem-head { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+#stemInfo { flex: 1; min-width: 0; color: var(--dim); font-size: 12px; }
+#stemRows { overflow-y: auto; min-height: 0; }
+.stem-row { display: flex; align-items: center; gap: 8px; height: 30px; }
+.stem-row .stem-name { width: 96px; flex-shrink: 0; font-size: 12px; }
+.stem-row canvas { flex: 1; min-width: 0; height: 24px; background: #1a140e; border-radius: 3px; }
+.stem-row.silent .stem-name, .stem-row.silent canvas { opacity: 0.4; }
+.stem-row .stem-solo { width: 28px; padding: 2px 0 !important; }
+.stem-row.playing .stem-name { color: var(--accent); }
+
 /* ---------- playlists ---------- */
 #playlistSection #newPlaylist { margin-bottom: 8px; margin-top: 0; }
 #playlistEmptyHint { margin: 0 0 8px; }

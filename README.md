@@ -101,6 +101,26 @@ you sort a column again.
 | Checkbox | Selects samples. Shift-click selects a range, and the header checkbox selects everything currently shown. Add to playlist, remove, and tag edits then apply to the whole selection. |
 | **Editor** tab | Opens the section editor. It keeps the sample already open; otherwise it uses a checked row (the last one you checked), the sample that is playing, or the first row. ✂ on a list row opens the Editor tab for that sample. Drag the waveform to choose a region. **Loop section** repeats just that region. **Speed** slows or speeds the sample's audition (one rate for the whole source, so pitch moves with it). **Save as new** writes a new WAV beside the original and leaves that file alone. **Replace original…** overwrites the file with the region only after you confirm. |
 
+## Splitting a sample into stems
+
+**Split stems** in the Editor separates the open sample, or just the selected section, into 12
+stems: drums, bass, vocals, piano, acoustic guitar, electric guitar, wind, pitched percussion,
+keys, sitar, SFX and strings. Stems with next to nothing in them are dimmed and left unchecked.
+Play one with ▶, play the checked ones together, or **Save checked** to write them as new WAVs
+beside the original. One split covers up to 120 seconds.
+
+It runs [DeFormer](https://huggingface.co/facebook/DeFormer) by Or Tal and Yossi Adi (Meta) on
+your computer. The first split asks, then downloads PyTorch (several GB on disk), DeFormer's code
+and the model (**Best** 610 MB, **Fast** 184 MB). It needs [uv](https://docs.astral.sh/uv/) or
+Python 3.10 to 3.13 installed.
+
+**Best** takes about 29 seconds for a 7-second loop on an Intel Arc Pro B70 and peaks at about 7 GB of GPU
+memory. NVIDIA GPUs should work but are untested. Without either, it runs on the CPU, which is slow.
+
+DeFormer's code and weights are licensed
+[CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/): non-commercial use only. They are
+not part of this repository; Atomica downloads them from Meta.
+
 ## Performance
 
 Roughly 80 ms per sample end to end with embeddings on (analysis parallelized
@@ -149,10 +169,14 @@ src/main/
     analysis-worker.js     per-file analysis (pool sized to CPU count)
     embed-worker.js        CLAP embeddings (single worker, batched)
     layout-worker.js       UMAP / PCA projection to 2D
+  stems/
+    stems.js               stem splitter: first-run setup, running and cancelling splits
+    stem_runner.py         runs DeFormer in its own Python process
 src/renderer/
   index.html, style.css
   starmap.js               WebGL point renderer, picking, pan/zoom, transitions
   app.js                   UI wiring, styling, audition, axes layout
+  stem-panel.js            the Editor's stem list: play, check, save
 ```
 
 Settings and the analysis cache live in Electron's userData directory
