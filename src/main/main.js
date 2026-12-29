@@ -1237,8 +1237,10 @@ async function saveStems(names) {
   const list = [...new Set(Array.isArray(names) ? names : [])];
   const source = stemSplitter().source();
   if (!list.length || !source) throw new Error('no stems to save');
-  const genre = library.get(source)?.override?.genre;
+  // A stem keeps the sample's manual tags except the instrument, which no longer applies.
+  const { instrument, ...kept } = library.get(source)?.override || {};
   const saved = [];
+  let error = '';
   try {
     for (const name of list) {
       const channels = await stemSplitter().readChannels(name);
@@ -1249,16 +1251,17 @@ async function saveStems(names) {
         fileName: `${base.slice(0, -path.extname(base).length)} (${name.replace(/_/g, ' ')}).wav`,
         sampleRate: STEM_RATE,
         channels,
-      }, { publish: false, override: genre ? { genre } : null });
-      saved.push(result.name);
+      }, { publish: false, override: Object.keys(kept).length ? { ...kept } : null });
+      saved.push({ stem: name, file: result.name });
     }
-  } finally {
-    if (saved.length) {
-      await saveCache();
-      publishLibraryChange();
-    }
+  } catch (err) {
+    error = err.message;
   }
-  return saved;
+  if (saved.length) {
+    await saveCache();
+    publishLibraryChange();
+  }
+  return { saved, error };
 }
 
 // Write the selected PCM back as 16-bit WAV. Copy keeps the source file; replace overwrites it.

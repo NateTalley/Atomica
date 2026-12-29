@@ -2081,6 +2081,7 @@ function setSampleVolumes(paths, value) {
     sampleGain.gain.setValueAtTime(level, audioCtx.currentTime);
   }
   if (sectionEditPath && paths.includes(sectionEditPath)) syncEditorVolume();
+  StemPanel.syncVolume();
   scheduleVolumeSave();
 }
 

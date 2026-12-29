@@ -6,10 +6,12 @@ const StemPanel = (() => {
     ac_guitar: 'Acoustic guitar', e_guitar: 'Electric guitar', pitched_perc: 'Pitched perc', sfx: 'SFX',
   };
   let busy = false;
+  let cancelled = false; // set by Cancel, which can come before the main process has a job
   let result = null; // { path, device, stems }
   let checked = new Set();
   let buffers = new Map();
   let playing = []; // source nodes
+  let gain = null; // the sample's own volume
   let playToken = 0;
 
   const label = (name) => LABELS[name] || name[0].toUpperCase() + name.slice(1);
@@ -22,6 +24,7 @@ const StemPanel = (() => {
       src.disconnect();
     }
     playing = [];
+    if (gain) { gain.disconnect(); gain = null; }
     for (const row of $('stemRows').children) row.classList.remove('playing');
   }
 
@@ -40,12 +43,15 @@ const StemPanel = (() => {
         return buffers.get(name);
       }));
       if (token !== playToken) return;
+      gain = audioCtx.createGain();
+      syncVolume();
+      gain.connect(masterGain);
       const at = audioCtx.currentTime + 0.03; // one start time keeps the stems in sync
       playing = bufs.map((buffer) => {
         const src = audioCtx.createBufferSource();
         src.buffer = buffer;
         src.loop = $('seLoop').checked;
-        src.connect(masterGain);
+        src.connect(gain);
         src.start(at);
         return src;
       });
@@ -54,6 +60,11 @@ const StemPanel = (() => {
     } catch (e) {
       showNotice({ msg: `Can't play the stems: ${e.message}` });
     }
+  }
+
+  function syncVolume() {
+    const idx = result ? dataset.paths.indexOf(result.path) : -1;
+    if (gain && idx >= 0) gain.gain.value = sampleVolume(idx);
   }
 
   function drawPeaks(canvas, peaks) {
@@ -127,7 +138,9 @@ const StemPanel = (() => {
   }
 
   // The chosen range as 44.1 kHz stereo, which is what the model takes.
-  async function clip(idx, sec) {
+  async function clip(path, sec) {
+    const idx = dataset.paths.indexOf(path); // the library can reorder while a dialog is open
+    if (idx < 0) throw new Error('the sample left the library');
     const buf = await loadAudioBuffer(idx);
     const range = sec ? SectionEditor.frameRange(sec.start, sec.end, buf.length) : { startFrame: 0, endFrame: buf.length };
     const frames = Math.max(1, Math.round(((range.endFrame - range.startFrame) / buf.sampleRate) * RATE));
@@ -153,20 +166,25 @@ const StemPanel = (() => {
   }
 
   async function split() {
-    if (busy) { api.stemsCancel(); return; }
+    if (busy) { cancelled = true; api.stemsCancel(); return; }
     const path = sectionEditPath;
-    const idx = dataset && path ? dataset.paths.indexOf(path) : -1;
-    if (idx < 0) return;
+    if (!dataset || !path || !dataset.paths.includes(path)) return;
     const model = $('seStemModel').value;
     const sec = $('seStemRange').value === 'section' ? { ...ensureSection(path) } : null;
+    const checkCancelled = () => { if (cancelled) throw new Error('cancelled'); };
     busy = true;
+    cancelled = false;
     syncButtons();
     try {
       const status = await api.stemsStatus(model);
       if (!status.ready && !await confirmSetup(status)) return;
-      const channels = await clip(idx, sec);
-      const next = await api.stemsSplit({ path, channels, model, allowSetup: true });
+      checkCancelled();
+      const channels = await clip(path, sec);
+      checkCancelled();
       stop();
+      result = null; // the main process drops the previous stems when a split starts
+      $('stemPanel').hidden = true;
+      const next = await api.stemsSplit({ path, channels, model, allowSetup: true });
       result = next;
       buffers = new Map();
       checked = new Set(result.stems.filter((s) => !s.silent).map((s) => s.name));
@@ -187,8 +205,16 @@ const StemPanel = (() => {
     busy = true;
     syncButtons();
     try {
-      const saved = await api.stemsSave(names);
-      showNotice({ msg: `Saved ${saved.length} ${saved.length === 1 ? 'stem' : 'stems'} beside the original: ${saved.join(', ')}` });
+      await flushVolumeSave(); // the stems inherit the sample's volume
+      const { saved, error } = await api.stemsSave(names);
+      const done = `Saved ${saved.length} ${saved.length === 1 ? 'stem' : 'stems'} beside the original: ${saved.map((s) => s.file).join(', ')}`;
+      if (error) {
+        // Leave only the unsaved ones checked, so saving again makes no duplicates.
+        for (const s of saved) checked.delete(s.stem);
+        render();
+      }
+      if (!error) showNotice({ msg: done });
+      else showNotice({ msg: `Couldn't save every stem: ${error}.${saved.length ? ` ${done}` : ''}` });
     } catch (e) {
       showNotice({ msg: `Couldn't save the stems: ${e.message}` });
     } finally {
@@ -210,5 +236,5 @@ const StemPanel = (() => {
     window.addEventListener('resize', () => { if (!$('stemPanel').hidden) render(); });
   }
 
-  return { init, sync, stop };
+  return { init, sync, stop, syncVolume };
 })();
