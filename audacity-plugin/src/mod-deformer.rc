@@ -1,0 +1,3 @@
+#include <winresrc.h>
+RUNNER RCDATA "stem_runner.py"
+SETUP  RCDATA "setup.ps1"
